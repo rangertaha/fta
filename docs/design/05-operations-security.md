@@ -62,6 +62,19 @@
   - `fta --remote <name> …` (or `FTA_REMOTE`) runs any command against that server. `server start` is refused remotely.
 - **Implementation notes**: rustls with the `ring` provider, installed explicitly because several providers are compiled in. Fingerprints use SHA-256 of the DER certificate.
 
+### 6.5.1 MCP as implemented (M1e)
+- **`fta mcp`**: an MCP server over stdio, speaking JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `ping`; protocol revisions 2025-06-18, 2025-03-26 and 2024-11-05).
+- **Tools are generated from the operation catalog**: every operation that is not human-only is a tool (`whoami`, `server_status`, `audit_list`, `secret_list`, …). **Human-only operations are never tools**; a parity test enforces both directions.
+- **Identity**: tools call `ftad` with the agent's own credentials, so authorization and audit happen in `ftad` as for any client.
+  - `fta mcp` **refuses to run as the local owner**: it needs `FTA_TOKEN` (an AI principal's token) or `--remote` (a certificate issued to an AI principal). `--as-owner` overrides this explicitly.
+  - Denials come back as tool errors (`isError: true`), not protocol failures.
+- **Results**: `structuredContent`, plus the same JSON as text. They're bounded: `audit_list` defaults to 20 entries (max 200), with a `next_before_seq` cursor.
+- **Client configuration** (any MCP client):
+  ```json
+  { "mcpServers": { "fta": { "command": "fta", "args": ["mcp"], "env": { "FTA_TOKEN": "fta_…" } } } }
+  ```
+  Create the token with `fta principal add <agent> --kind ai --role developer --owner <you>`.
+
 ### 6.2 Observability (from M1)
 - **OpenTelemetry traces** for agent → order manager → Raft → gateway → broker, and for client → server → agent.
 - **Prometheus metrics**: feed lag, order round-trip time, Raft commit latency, lease renewals, gateway error rates, agent CPU and memory, job queue depth.

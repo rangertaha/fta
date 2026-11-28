@@ -604,3 +604,142 @@ fn remote_profile_over_mtls() {
 
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+#[test]
+fn mcp_server_for_ai_agents() {
+    let Some(ftad) = ftad_path() else {
+        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+
+    // Without a token, `fta mcp` refuses to act as the local owner.
+    let refused = fta_env(tmp.path(), &ftad, "", &[], &["mcp"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("refusing to serve MCP as the local owner")
+    );
+
+    let me: serde_json::Value =
+        serde_json::from_str(stdout(&fta(tmp.path(), &ftad, &["--json", "whoami"])).trim())
+            .unwrap();
+    let owner = me["principal"]["name"].as_str().unwrap().to_owned();
+    let add = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "principal",
+            "add",
+            "agent",
+            "--kind",
+            "ai",
+            "--role",
+            "developer,operator",
+            "--owner",
+            &owner,
+        ],
+    );
+    let token = serde_json::from_str::<serde_json::Value>(stdout(&add).trim()).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"whoami","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"audit_list","arguments":{"limit":3}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"principal_list","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"secret_get","arguments":{"path":"x"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"ping"}"#,
+    ]
+    .join("\n");
+    let out = fta_env(
+        tmp.path(),
+        &ftad,
+        &format!("{requests}\n"),
+        &[("FTA_TOKEN", &token)],
+        &["mcp"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let replies: std::collections::HashMap<u64, serde_json::Value> = stdout(&out)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .map(|v| (v["id"].as_u64().unwrap(), v))
+        .collect();
+    assert_eq!(
+        replies.len(),
+        8,
+        "one reply per request, none for the notification"
+    );
+
+    assert_eq!(replies[&1]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(replies[&1]["result"]["serverInfo"]["name"], "fta");
+
+    let tools: Vec<String> = replies[&2]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(tools.contains(&"audit_list".to_owned()) && tools.contains(&"secret_list".to_owned()));
+    for human_only in [
+        "secret_get",
+        "secret_put",
+        "principal_add",
+        "vault_unseal",
+        "vault_init",
+        "auth_totp_enroll",
+        "remote_issue",
+    ] {
+        assert!(
+            !tools.iter().any(|t| t == human_only),
+            "{human_only} must not be an MCP tool"
+        );
+    }
+
+    let who = &replies[&3]["result"];
+    assert_eq!(who["isError"], false);
+    assert_eq!(who["structuredContent"]["name"], "agent");
+    assert_eq!(who["structuredContent"]["kind"], "ai");
+
+    let log = &replies[&4]["result"]["structuredContent"];
+    assert_eq!(
+        log["entries"].as_array().unwrap().len(),
+        3,
+        "bounded by limit"
+    );
+    assert!(log["next_before_seq"].is_u64(), "pagination cursor");
+
+    assert_eq!(
+        replies[&5]["result"]["isError"], true,
+        "admin-only: denied as a tool error, not a crash"
+    );
+    assert!(
+        replies[&5]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("permission denied")
+    );
+    assert_eq!(
+        replies[&6]["result"]["isError"], true,
+        "human-only tools don't exist"
+    );
+    assert_eq!(replies[&7]["error"]["code"], -32601);
+    assert_eq!(replies[&8]["result"], serde_json::json!({}));
+
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}
