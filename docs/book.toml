@@ -1,0 +1,20 @@
+[book]
+title = "fta — design documentation"
+description = "Design of fta: a Rust platform for developing, testing and running trading agents across a network of servers."
+authors = ["fta contributors"]
+language = "en"
+src = "design"
+
+[output.html]
+git-repository-url = "https://github.com/rangertaha/fta"
+edit-url-template = "https://github.com/rangertaha/fta/edit/main/docs/{path}"
+site-url = "/fta/"
+default-theme = "light"
+preferred-dark-theme = "navy"
+
+[output.html.search]
+enable = true
+
+[output.html.fold]
+enable = true
+level = 1

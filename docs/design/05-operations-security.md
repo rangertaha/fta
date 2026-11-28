@@ -1,0 +1,97 @@
+<!-- fta design docs. Section numbers (§N.M) are global across docs/design/. Start with docs/design/README.md. -->
+
+## 6. API, security, operations
+### 6.1 API and clients
+- One op definition (`fta-api`) generates the gRPC service, the CLI and the MCP tools. A CI parity test checks coverage, with the human-only ops (§3.5) as explicit exceptions.
+- Clients connect over UDS locally and mTLS remotely. Roles: `viewer`, `operator`, `developer`, `trader`, `admin`, granted to **human or AI principals** (§6.5). Every op is audited, with its trace ID and principal.
+
+### 6.2 Observability (from M1)
+- **OpenTelemetry traces** for agent → order manager → Raft → gateway → broker, and for client → server → agent.
+- **Prometheus metrics**: feed lag, order round-trip time, Raft commit latency, lease renewals, gateway error rates, agent CPU and memory, job queue depth.
+- Structured JSON logs carrying trace IDs. `fta top` gives a live cluster view.
+- Alerts (phone push via Telegram or ntfy, email, webhook; desktop when the laptop is on): failover, reconcile breaks, a stale feed, a sealed server, kill-switch activation, a gate failure. **Alerts are sent by the cloud servers**, so they arrive while the laptop is off.
+- **Remote emergency halt**: `fta kill …` from any device with a client certificate, or a signed one-time kill link / chat command with 2FA. Only *halting* is possible this way; resume and live approval stay on the interactive human-only path.
+
+### 6.3 Time
+- **Clock sync is required**: chrony/NTP on every server.
+- ftad measures its offset from its peers and the brokers' server time. Over **100 ms of skew** raises an alarm, and over **max_skew (500 ms)** the node is **excluded from holding leases**.
+
+### 6.4 Upgrades, backup, recovery
+- **Rolling upgrades** of ftad: protocol version negotiation (host/v1, cluster/v1, api/v1, N-1 compatible), and `fta server drain` before each node.
+- **Backup**: Raft snapshots plus blob store and lake (Delta versions) to object storage on a schedule. `fta backup|restore` is tested in CI with a restore drill.
+- **Disaster recovery**: losing a majority puts the cluster into **fail-closed** mode (no new orders; agents halt per policy). `fta cluster recover --force-new-quorum` is a documented, admin-only procedure.
+
+### 6.5 Developers: humans and AI agents
+**A developer is a *principal* of kind `human` or `ai`.** Both use the same ops: humans through the CLI, AI agents through MCP (`fta mcp`, typically run by an AI coding agent next to the agent's source). The two kinds can build, test, train and publish the same things.
+- **Full developer loop over MCP**: `agent_new`, `agent_dev`, `agent_conformance`, `test`, `test_sweep`, `train`, `jobs_*`, `run_report`, `run_compare`, `agent_publish`, `agent_deploy` (paper only), `agent_logs`, `agent_call`, `data_query`, `datasets`, and `iface/schema` lookups.
+  - Building the binary is a local step (`cargo build` and similar), which a coding agent runs itself.
+  - Results come back as **structured data** (run reports, metrics, gate status, diffs), not only text, so an AI can iterate on them.
+- **Documentation for AIs**: MCP resources `fta://guide`, `fta://sdk/rust`, `fta://proto/host/v1` and `fta://examples`, generated from the same docs as the human guide. Every MCP tool has a JSON Schema and examples.
+- **Identity**:
+  - every principal has its own credentials and its own **publisher signing key**;
+  - an AI principal is created by a human (`fta user add --kind ai --name research-bot --owner alice`) and is always accountable to that owner;
+  - AI keys live in the local `fta-secrets` of the machine running `fta mcp`.
+- **Provenance**: every artifact, model and run records `author_kind`, `principal` and the owning human. For AI authors it can also record the AI client and model. `fta agent versions` shows it.
+- **Plane permissions for AI principals** (§14.1): **full autonomy in the research plane** (lab, SQL, experiments, backtests, training, shadows) within budgets and holdout rules; **requests only** in the control plane (promotion, allocation, budget, secret-grant requests go to the approvals queue); **no direct access** to the trading plane (read-only `live.*`/`ledger.*` views and halt only).
+- **Research discipline for AI principals** (§13): search the research journal before opening a question (similar refuted questions are shown); **trial budgets per research question**; conclusions must be journaled; MCP results are budgeted and paginated, with explain tools and decision logs.
+- **Guardrails for AI principals** (enforced in ftad, not in the MCP client):
+  - roles default to `developer` + paper `trader`; they can never hold `admin`;
+  - the human-only ops stay human-only (§3.5): live approval, risk limits, kill-switch release, membership;
+  - an **AI-authored artifact needs a human review step** before the → live gate (`fta agent review <a@v>` shows the diff from the previous version, the manifest changes and the run reports);
+  - **budgets per principal**: GPU and CPU hours, concurrent jobs, data-query volume and paper deployments. Exhausting a budget pauses that principal's jobs and notifies the owner;
+  - all AI actions are audited with the principal and the MCP session.
+- **Humans and AIs work together**: either kind can take over a project. Run reports, gates and review notes are shared, and `fta agent review` lets a human comment back through MCP-visible review notes.
+
+### 6.6 Secrets manager (`fta-vault`)
+**All credentials live in one secrets manager**, built into ftad as a `consensus` stateful service (§2.6): broker API keys, provider keys, node and CA keys, publisher signing keys, webhook tokens and plugin secrets. Credentials never appear in config files, manifests, logs, traces, environment variables or agent processes.
+
+**Storage and encryption** (envelope encryption, Vault-style):
+- Each secret version is encrypted with its own random **data key (DEK)**, using XChaCha20-Poly1305. The DEK is wrapped by the cluster **key-encryption key (KEK)**. Only ciphertext is written to Raft, snapshots and backups.
+- **KEK protection** (a pluggable `fta.ext.secrets.v1` *seal* backend):
+  - `kms`: AWS, GCP or Azure KMS. **The default on cloud `core`/`worker` servers**, giving **automatic unseal on reboot**, which is required for live trading with the laptop off. The VM's cloud identity is allowed to decrypt the KEK, and nothing else is;
+  - `tpm2`: sealed to the server's TPM, for unattended restarts on bare metal;
+  - `shamir`: the KEK is split into N shares, and K of them unseal it (`fta vault unseal`). Strongest, but **needs humans after every restart**, so it is the default only for self-hosted servers without KMS or TPM. It is also always available as the **recovery path** (the recovery shares are kept offline);
+  - `vault-transit`: an external HashiCorp Vault;
+  - `passphrase` / OS keyring / `tpm2`: for laptops and workstations (standalone or `dev`).
+- Each `core` server unseals independently. **A sealed server serves no secrets and takes no leases** (fail closed).
+- Secrets are versioned (`broker/binance/main@3`); old versions are retained for rollback, then destroyed.
+
+**Access model**:
+- **Path-based policies** decide who may read what (`broker/<venue>/<account>/*`, `provider/<name>/*`, `plugin/<name>/*`, `node/*`, `publisher/<principal>`). Identities are principals (human/AI) and **workloads** (a gateway instance, a provider plugin), identified by their mTLS identity plus their plugin/agent hash.
+- **Workloads receive secrets only at runtime, by lease**:
+  - a gateway or plugin asks `fta-vault`, which checks the policy, the node class (§2.0: never `dev` for broker keys) and the plugin's `secrets` capability grant (§7.3);
+  - the secret is delivered over mTLS with a **short TTL** (default 1 h, renewable) and held in memory only;
+  - **revoking or rotating** a secret invalidates its leases, and holders get the new version on renewal.
+- **Agents never receive broker or provider secrets.** An agent may only read secrets under its own `agent/<deployment>/*` path, and only if its manifest declares it.
+- **Humans and AIs**:
+  - `fta secret put|get|ls|rotate|rm|history|policy`;
+  - `get` of a broker key is admin-only and **human-only** (not over MCP);
+  - AI principals can't read secret values at all. They can only reference secrets by path in configuration (e.g. `credentials = "secret://broker/binance/paper"`).
+
+**Handling in memory**:
+- The `Secret<T>` type wraps the value, using the `secrecy` and `zeroize` crates:
+  - it has no `Debug`/`Display`/`Serialize`;
+  - it is zeroized on drop;
+  - pages are `mlock`ed where possible.
+- Telemetry has a redaction layer and a CI lint for secret-typed fields reaching logs.
+
+**Rotation and hygiene**:
+- `fta secret rotate broker/binance/main` follows a **dual-key overlap** procedure:
+  1. add the new key;
+  2. verify it with a read call;
+  3. switch the gateways over;
+  4. revoke the old key at the broker (manually, or via the broker API where one exists).
+- **Scheduled rotation reminders** and **age alerts**.
+- **Permission checks on registration and daily**: a broker key with withdrawal permission is refused (§2.4), and paper/live keys must match their endpoints.
+- **Dynamic credentials where possible**:
+  - node mTLS certificates are issued by the built-in **CA** with short lifetimes (default 30 days) and auto-renewed;
+  - agent instance tokens and capability tokens are short-lived and derived, never stored.
+
+**Audit and recovery**:
+- Every read, lease, rotation and policy change is audited with the principal, workload, node and trace ID. `fta secret audit <path>` shows the history.
+- Backups contain only ciphertext. **Restoring them needs the unseal shares**, and a documented break-glass procedure covers losing them.
+- **Laptops** have a local vault (passphrase, OS keyring or TPM seal).
+  - As a `dev` node: it holds only the laptop's own provider keys and publisher key, is never replicated, and the cluster never sends its broker keys to it.
+  - **Standalone**: it also holds the broker keys of the accounts the laptop trades itself, under the same policies, rotation and withdrawal-permission checks.
+
+**External managers**: through `fta.ext.secrets.v1`, the *storage* can also be HashiCorp Vault, AWS Secrets Manager, or 1Password Connect. The same policies, leases, redaction and audit then apply on top.

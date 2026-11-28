@@ -1,0 +1,165 @@
+<!-- fta design docs. Section numbers (§N.M) are global across docs/design/. Start with docs/design/README.md. -->
+
+## 4. Data, feeds and TA
+- **Providers** (ADR-0003): **Coinbase first, then Kraken**, then Alpaca, Polygon and Yahoo. (`BINANCE` in examples is illustrative only.) Each has a `HistoricalClient` and a `LiveFeedClient`, normalized to the canonical model, and each must pass a **connector conformance suite**.
+- **Historical backfill runs on the developer's local server, not distributed.**
+  - Every `ftad` has its **own local lake** (Delta/Parquet under `~/.local/share/fta/lake`, or the server's data dir), queried with DataFusion. The server is the **only writer of its own lake**, so writes need no coordination.
+  - A developer backfills on **the server they are using**, usually the `ftad` on their own workstation: `fta data sync <provider> <dataset> --instruments … --from … --to …`, scheduled refreshes, and gap repair.
+  - Backfill jobs run in a **local queue** with bounded concurrency per provider, sized to the provider's rate limits. They are **resumable**, with a checkpoint per (dataset, partition): stop the server, restart it, and the backfill continues with nothing lost or duplicated.
+  - Provider credentials (where needed) are in that server's `fta-secrets`.
+  - **Data reaches other servers in two ways**:
+    - **on request** (§4.3): any server can query historical data from a peer that has it;
+    - **as datasets**: for train/test jobs and gates, the pinned dataset is published as an artifact (§4.2) and fetched by hash, which keeps results reproducible.
+  - Servers that run paper or live agents can also backfill their own **small warmup windows** directly from providers, with the same pipeline.
+- **Feed handlers** (borrowed from exchange market-data practice, §12):
+  - **A/B line arbitration**: the primary and hot-standby ingest servers both subscribe, and consumers take the first copy of each sequence number;
+  - **gap detection** with snapshot recovery (REST snapshot plus a buffered replay for order books);
+  - staleness detection that blocks new orders on stale instruments;
+  - optional recording to the lake for exact replay.
+- **Lake**: covered in §4.1. It is local to each server, written only by that server; readers pin Delta versions.
+
+- **Survivorship-free universes and broader data types** (delisted instruments, point-in-time membership, venue status, funding/OI/liquidations/book imbalance/on-chain/fundamentals/events, `ts_known` for revised data): see §13.7.
+- **Indicators** (`fta-ta`): batch, incremental and UDWF implementations (SMA, EMA, RSI, ATR, BBands and MACD first), with a test that batch and incremental results are equal.
+
+### 4.1 Backfill pipeline, canonical data model and lake (queried with DataFusion)
+**Every provider's data lands in one standardized, normalized form**, so agents, backtests and training never see provider differences. A query for `BTCUSDT.BINANCE` 1-minute bars looks the same whether the data came from Binance, Polygon or a CSV import.
+
+*Storage vs. query engine*: data is stored as **Parquet files in Delta Lake tables** (ACID commits, versions for time travel, schema enforcement). **DataFusion is the query engine** over those tables. Every server registers the same catalog and runs SQL, indicator UDWFs and Arrow-batch reads against it. (DataFusion doesn't persist data itself; Delta + Parquet is its storage.)
+
+**Pipeline on the developer's local server** (one stage per module, each testable alone):
+```
+provider plugin ─► 1. fetch (raw, rate-limited, checkpointed)
+                ─► 2. normalize → canonical Arrow RecordBatch   (in the plugin, via fta.ext.provider.v1)
+                ─► 3. validate  (schema + quality rules; rejects → quarantine)
+                ─► 4. map symbols → InstrumentId (ref.symbology, point-in-time)
+                ─► 5. dedupe on the table's natural key; merge with existing partitions
+                ─► 6. write Delta commit (local lake, single writer) + lineage record
+                ─► 7. derive (bars from trades, consolidated + adjusted views), compact
+```
+- **Medallion layers** (Databricks-style, §12):
+  - **raw** (optional, per provider, as received; kept so data can be re-normalized after a bug fix);
+  - **canonical** (normalized; the source of truth for queries);
+  - **derived** (aggregations, consolidated multi-source series, adjusted prices).
+- A provider plugin **must output the canonical schema**. The host rejects any batch that doesn't match, and the connector conformance suite checks the plugin's mapping against golden provider samples.
+
+**Normalization rules** (applied to every provider):
+| Aspect | Standard |
+|---|---|
+| Instrument identity | `InstrumentId = SYMBOL.VENUE`, venue = ISO 10383 **MIC** (crypto venues get fta-assigned codes such as `BINANCE`). Provider tickers are mapped through `ref.symbology` (valid_from/valid_to). FIGI/ISIN are stored where available |
+| Time | UTC, `int64` **nanoseconds**: `ts_event` (exchange time), `ts_recv` (received), `ts_ingest` (written). Bars are labelled by **open time**, with a canonical interval (`1s, 1m, 5m, 1h, 1d, …`) |
+| Prices and sizes | fixed-point `int64` with scale 1e-9 (`price`, `size`), plus the instrument's `price_increment`/`size_increment`. No floats in canonical tables |
+| Units | sizes in base units; contract `multiplier` and `quote_currency` come from the instrument, not per row |
+| Enums | standardized `aggressor_side (BUY/SELL/NONE)`, `bar_source (PROVIDER/DERIVED)`, `action_type` (split, dividend, symbol change, …) |
+| Adjustments | **unadjusted prices are stored**. Corporate actions go in `ref.corporate_actions`, and adjusted series are derived views computed at query time (no silent rewriting of history) |
+| Provenance | every row carries `source` (provider) and `ingest_id`. `lineage` records which provider request, plugin version and normalization version produced each commit |
+| Quality | a `quality` bitflag per row (e.g. `GAP_FILLED`, `OUT_OF_SESSION`, `SUSPECT_PRICE`); failing rows go to `quarantine.<table>` with the rule that failed |
+
+**Canonical tables** (schemas defined once in `fta-core`, generated as Arrow schemas, enforced on write; schema evolution is additive only):
+| Table | Natural key (dedupe) | Main columns |
+|---|---|---|
+| `ref.instruments` | `instrument_id, valid_from` | venue, asset_class, base, quote, quote_currency, multiplier, price/size increments, expiry, strike, option type, valid_from/to |
+| `ref.symbology` | `source, provider_symbol, valid_from` | instrument_id, valid_to |
+| `ref.venues` / `ref.calendars` | `mic` / `mic, date` | timezone, sessions, holidays, early closes |
+| `ref.corporate_actions` | `instrument_id, ex_date, action_type` | ratio, amount, currency |
+| `md.trades` | `instrument_id, ts_event, trade_id, source` | price, size, aggressor_side, ts_recv, quality |
+| `md.quotes` (L1) | `instrument_id, ts_event, seq, source` | bid_px, bid_sz, ask_px, ask_sz |
+| `md.book_deltas` / `md.book_snapshots` (L2) | `instrument_id, ts_event, seq, source` | side, price, size, action / levels |
+| `md.bars` | `instrument_id, interval, ts_event, source` | open, high, low, close, volume, vwap, trade_count, bar_source |
+| `md.funding`, `md.open_interest` | `instrument_id, ts_event, source` | rate / value (crypto, futures) |
+| `derived.bars_consolidated` (view/table) | `instrument_id, interval, ts_event` | the best-source bar by per-venue **source priority**, with `source` kept |
+| `derived.bars_adjusted` (view) | — | bars × corporate-action factors, point-in-time |
+
+**Physical layout**:
+- Partitioned Hive-style by `asset_class / venue / date` (bars use `month` for daily intervals).
+- Within files, rows are **sorted by `instrument_id, ts_event`** (Z-order on large tables), so per-instrument range scans prune files.
+- Target file size 128–512 MB. **Compaction (`OPTIMIZE`) and `VACUUM`** run on each server's own lake on a schedule, and readers are unaffected thanks to snapshot isolation.
+
+**Querying (DataFusion, on every server)**:
+- One catalog, `fta`, with schemas `ref`, `md`, `derived`, `quarantine`.
+- Indicators are available as SQL window functions (UDWFs from `fta-ta`).
+- As-of joins are used for reference data.
+- Interfaces:
+  - `fta data query "SELECT … FROM md.bars WHERE instrument_id='BTCUSDT.BINANCE' AND interval='1m' AND date >= '2025-01-01'"`;
+  - `fta data bars BTCUSDT.BINANCE 1m --from … --ind rsi:14`;
+  - MCP `data_query`;
+  - for agents, `Data.Query/History` (Arrow IPC, clock-bounded, §3.3).
+- Every query is pinned to a Delta version (recorded in run manifests for reproducibility).
+
+**Data commands**:
+- `fta data providers`;
+- `fta data sync <provider> <dataset> --instruments … --from … --to …`;
+- `fta data status` (backfill progress and checkpoints);
+- `fta data validate <table> [--repair]`;
+- `fta data gaps <instrument> <interval>` (checked against the venue calendar);
+- `fta data lineage <table> <partition>`;
+- `fta data renormalize <provider> --from …` (rebuilds canonical tables from raw after a mapping fix);
+- `fta data compact`.
+
+
+### 4.2 Data for training and testing (developer experience)
+**The canonical data exists to train and test agents.** Humans (CLI, Python) and AI developers (MCP) get it the same way: discover it, pin it, split it, build features and labels, then use it locally or on servers.
+
+**1. Discover**:
+- `fta data catalog [--asset crypto] [--venue BINANCE]` lists instruments, intervals and date coverage, with a **quality score** per (instrument, interval, month) and the gaps checked against the venue calendar.
+- `fta data describe md.bars` shows the schema, natural key, sample rows and sources.
+- MCP has the same tools (`datasets`, `dataset_describe`, `data_coverage`), returning structured results.
+
+**2. Pin a dataset** (versioned, reproducible):
+```
+fta data dataset create btc-eth-1m --select "md.bars: BTCUSDT.BINANCE, ETHUSDT.BINANCE; interval=1m; 2021-01-01..2025-06-30" \
+     [--consolidated] [--adjusted] [--min-quality 0.99]
+```
+- A **dataset** is a named selection plus **pinned Delta versions**, which gives it an immutable content hash (`btc-eth-1m@3`).
+- Train and test jobs, run manifests and gates refer to datasets, not to raw date ranges, so every result can be traced back to exact data.
+- New data creates a new dataset version. It never changes an existing one.
+- Datasets used for gates must meet a quality threshold and have no unresolved gaps.
+
+**3. Split, with a protected holdout**:
+```
+fta data split btc-eth-1m@3 --train 2021-01..2023-12 --val 2024-01..2024-06 --test 2024-07..2025-06 --embargo 5d
+```
+- The splits are stored with the dataset. Train jobs **only receive the train/val windows**, enforced by the clock-bounded `Data` API (§3.3).
+- **The test window is a locked holdout.** Only gate runs (`fta test --gate`) can read it, and every access is counted and shown in the gate report. Repeatedly evaluating on the same holdout raises a warning (overfitting risk) and counts toward the PBO/DSR penalty.
+- This applies equally to human and AI developers. It matters most for AI developers that iterate quickly.
+- Ad-hoc backtests use the val window, or any data outside the holdout.
+
+**4. Features and labels** (point-in-time, with train/serve parity):
+- **Features** are defined once, as SQL with `fta-ta` UDWFs or as `fta.ext.indicator` plugins. They are computed **in batch** for training (`derived.features_<set>`, materialized per dataset version) and **incrementally** in the live agent. The batch == incremental test (§4) guarantees that the model sees the same features in training and in live trading.
+- **Labels** (forward returns, triple-barrier, meta-labels) use future data by definition. They are **only available in train mode**, are computed by the server inside the train window (respecting the embargo), and can never be read in backtest, paper or live.
+- `fta data features build <feature-set> --dataset btc-eth-1m@3`, then `fta data features show`.
+
+**5. Use it locally or on servers**:
+- **Local**:
+  - data is already local, because the developer's own server did the backfill. `fta agent dev` and `fta test ./bin` run **offline on the laptop**;
+  - `fta data publish btc-eth-1m@3 [--split train,val]` makes a dataset available to the network (this happens automatically when a remote job needs it). The holdout is published only for gate runs, as a sealed blob that only the gate runner can open;
+  - `fta data fetch btc-eth-1m@3` gets a dataset another developer published, into the local lake as read-only, with the same hashes;
+  - a local run and a server run on the same dataset hash give **identical results** (checked by the determinism gate);
+  - **Honest limit**: on the developer's own machine, the holdout lock stops access through fta's APIs and tools, but not someone reading the Parquet files directly. AI developers' tool sandboxes should therefore exclude the lake directory, and gate runs on a remote server use only the sealed holdout copy.
+- **On servers**: `fta train` and `fta test` jobs are scheduled close to the data (§3.5) and read pinned versions directly.
+- **Research and notebooks**: the Python SDK `fta.data.query(...)` / `fta.data.load("btc-eth-1m@3", split="train")` returns **pyarrow, polars or pandas** over Arrow IPC (zero-copy), for exploration in Jupyter. Rust has `fta_agent::data`, with the same calls.
+- **Test fixtures**: `fta-testkit` includes **synthetic market generators** (GBM, regime switching, jumps, injected gaps and bad ticks) and a small bundled **dev dataset**, so tests and new developers don't need any provider access.
+
+**Budgets and access**: data-query volume and pull size count toward each principal's budget (§6.5). Roles decide which datasets a principal can read. Holdout reads are only possible through gate runs, for every principal.
+
+### 4.3 Requesting historical data from other servers
+**Servers can request historical data from other servers when they don't have it locally.** Each lake stays local and has a single writer, and peers serve **read-only** queries from their own lake.
+
+- **Coverage advertisement**: every server publishes a compact **coverage summary** of its lake. For each (table, instrument, interval) it lists the date ranges, the Delta version, the quality score and the source license. Summaries are gossiped and updated after each backfill commit, and `fta data coverage --network` shows who has what.
+- **Resolution** (by `fta-data` with `fta-svc`), for a `Data.Query/History` request from an agent, a job, the CLI or MCP:
+  1. Serve from the **local lake** if it covers the request.
+  2. Otherwise find **peers whose coverage includes the request**. Pick one by `local_first` → lowest latency → least loaded, with the same health and circuit-breaker logic as other services.
+  3. A request spanning several holders (e.g. 2021–2023 on server A, 2024 on server B) is **split by partition** and the parts are merged (Arrow batches, ordered by `ts_event`).
+  4. If no server has the data, the error says which provider can backfill it, and `fta data sync` can be run on the requesting server.
+- **Transfer**: results stream as **Arrow IPC record batches, compressed with zstd** (§2.5), with backpressure. Predicates and projections are **pushed down** to the peer's DataFusion, so only the needed rows and columns cross the network.
+- **Consistency and reproducibility**: each remote read is **pinned to the peer's Delta version** at query start, and the response states `(server, table, version)`. Run manifests record these, and gate runs still require a **dataset hash** (§4.2). Remote queries are for exploration, warmup and ad-hoc work; datasets are for anything that must be reproduced.
+- **Caching**: the requesting server can keep a **read-only cache** of fetched partitions, keyed by (source server, table, partition, Delta version) with LRU eviction and a size limit (`fta data cache ls|clear`). `--materialize` stores the result as a fetched read-only table in its own lake. Cached data is never mixed into its own written tables.
+- **Access and licensing**:
+  - peers serve data according to roles and the requesting principal (who is always authenticated end to end);
+  - per-source **license flags** (`redistributable = false`, for example) block serving that source's rows to other servers;
+  - holdout windows registered for a project (§4.2) are enforced on remote reads too;
+  - remote query volume counts toward the principal's budget;
+  - serving is low priority (class `interactive`/`batch`), so it never slows live traffic.
+- **Commands**:
+  - `fta data query … [--from-server b]` (force a source);
+  - `fta data coverage [--network]`;
+  - `fta data fetch <table> --instruments … --from … --to … --from-server b` (copy a range into the local read-only cache or a materialized table).
