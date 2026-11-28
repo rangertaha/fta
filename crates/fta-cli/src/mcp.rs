@@ -15,6 +15,7 @@ use anyhow::{Result, bail};
 use fta_engine::auth::Op;
 use fta_rpc::api::v1 as pb;
 use fta_rpc::api::v1::audit_service_client::AuditServiceClient;
+use fta_rpc::api::v1::deployment_service_client::DeploymentServiceClient;
 use fta_rpc::api::v1::principal_service_client::PrincipalServiceClient;
 use fta_rpc::api::v1::remote_service_client::RemoteServiceClient;
 use fta_rpc::api::v1::run_service_client::RunServiceClient;
@@ -109,6 +110,32 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
                 "additionalProperties": false }),
         ),
+        Op::DeployRead => (
+            "Read deployments (agents running continuously): one by name, or all; with a name and `logs: N`, also the last N log lines.",
+            json!({ "type": "object", "properties": {
+                "name": { "type": "string" },
+                "logs": { "type": "integer", "minimum": 0, "maximum": 1000 } },
+                "additionalProperties": false }),
+        ),
+        Op::DeployManage => (
+            "Manage deployments (trader or operator role): deploy an agent binary in paper mode, or stop, start or remove a deployment.",
+            json!({ "type": "object", "properties": {
+                "action": { "type": "string", "enum": ["deploy", "stop", "start", "remove"] },
+                "name": { "type": "string" },
+                "agent_path": { "type": "string", "description": "deploy: absolute path of the agent binary on the server's machine." },
+                "params": { "type": "object" },
+                "dataset": { "type": "string", "default": "dev", "description": "deploy: dataset replayed as the live feed." },
+                "bar_interval_ms": { "type": "integer", "minimum": 1, "default": 1000 } },
+                "required": ["action", "name"], "additionalProperties": false }),
+        ),
+        Op::AgentCall => (
+            "Send a command to a running agent and return its reply. Built-in commands: status, ping.",
+            json!({ "type": "object", "properties": {
+                "name": { "type": "string", "description": "Deployment name." },
+                "command": { "type": "string" },
+                "args": { "description": "Command arguments (any JSON)." } },
+                "required": ["name", "command"], "additionalProperties": false }),
+        ),
         // Human-only operations have no tool (see `tool_name`).
         _ => ("", no_args()),
     }
@@ -134,6 +161,7 @@ struct Clients {
     secrets: SecretServiceClient<Ch>,
     remote: RemoteServiceClient<Ch>,
     runs: RunServiceClient<Ch>,
+    deployments: DeploymentServiceClient<Ch>,
 }
 
 impl Clients {
@@ -145,7 +173,8 @@ impl Clients {
             vault: VaultServiceClient::with_interceptor(ch.clone(), b.clone()),
             secrets: SecretServiceClient::with_interceptor(ch.clone(), b.clone()),
             remote: RemoteServiceClient::with_interceptor(ch.clone(), b.clone()),
-            runs: RunServiceClient::with_interceptor(ch, b),
+            runs: RunServiceClient::with_interceptor(ch.clone(), b.clone()),
+            deployments: DeploymentServiceClient::with_interceptor(ch, b),
         }
     }
 }
@@ -306,6 +335,98 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                 .map_err(e)?
                 .into_inner();
             crate::runs::report_json(&r)
+        }
+        Op::DeployRead => {
+            let d = &mut c.deployments;
+            let mut v = match str_arg(args, "name") {
+                Some(n) => crate::deploy::deployment_json(
+                    &d.get(pb::GetDeploymentRequest { name: n.to_owned() })
+                        .await
+                        .map_err(e)?
+                        .into_inner(),
+                ),
+                None => {
+                    let ds = d
+                        .list(pb::ListDeploymentsRequest {})
+                        .await
+                        .map_err(e)?
+                        .into_inner()
+                        .deployments;
+                    json!({ "deployments": ds.iter().map(crate::deploy::deployment_json).collect::<Vec<_>>() })
+                }
+            };
+            if let (Some(n), Some(lines)) = (
+                str_arg(args, "name"),
+                args.get("logs").and_then(Value::as_u64),
+            ) {
+                let r = d
+                    .logs(pb::DeploymentLogsRequest {
+                        name: n.to_owned(),
+                        lines: lines as u32,
+                    })
+                    .await
+                    .map_err(e)?
+                    .into_inner();
+                v["logs"] = json!(r.lines);
+            }
+            v
+        }
+        Op::DeployManage => {
+            let name = str_arg(args, "name")
+                .ok_or("missing required argument: name")?
+                .to_owned();
+            let d = &mut c.deployments;
+            let dep = match str_arg(args, "action").ok_or("missing required argument: action")? {
+                "deploy" => {
+                    d.deploy(pb::DeployRequest {
+                        name,
+                        agent_path: str_arg(args, "agent_path")
+                            .ok_or("deploy needs agent_path")?
+                            .to_owned(),
+                        params_json: args
+                            .get("params")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}))
+                            .to_string(),
+                        mode: "paper".into(),
+                        dataset: str_arg(args, "dataset").unwrap_or("dev").to_owned(),
+                        bar_interval_ms: args
+                            .get("bar_interval_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1000) as u32,
+                    })
+                    .await
+                }
+                "stop" => d.stop(pb::StopDeploymentRequest { name }).await,
+                "start" => d.start(pb::StartDeploymentRequest { name }).await,
+                "remove" => {
+                    d.remove(pb::RemoveDeploymentRequest { name: name.clone() })
+                        .await
+                        .map_err(e)?;
+                    return Ok(json!({ "removed": name }));
+                }
+                other => return Err(format!("unknown action {other:?}")),
+            }
+            .map_err(e)?
+            .into_inner();
+            crate::deploy::deployment_json(&dep)
+        }
+        Op::AgentCall => {
+            let r = c
+                .deployments
+                .call(pb::CallAgentRequest {
+                    name: str_arg(args, "name")
+                        .ok_or("missing required argument: name")?
+                        .to_owned(),
+                    command: str_arg(args, "command")
+                        .ok_or("missing required argument: command")?
+                        .to_owned(),
+                    args_json: args.get("args").map(Value::to_string).unwrap_or_default(),
+                })
+                .await
+                .map_err(e)?
+                .into_inner();
+            serde_json::from_str(&r.result_json).unwrap_or(Value::String(r.result_json))
         }
         Op::RunRead => match str_arg(args, "run_id") {
             Some(id) => crate::runs::report_json(

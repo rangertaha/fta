@@ -1,0 +1,100 @@
+// fta client API: deployments, agents running continuously under the supervisor (fta.api.v1).
+syntax = "proto3";
+
+package fta.api.v1;
+
+service DeploymentService {
+  // Creates (and starts) a deployment.
+  rpc Deploy(DeployRequest) returns (Deployment);
+  rpc List(ListDeploymentsRequest) returns (ListDeploymentsResponse);
+  rpc Get(GetDeploymentRequest) returns (Deployment);
+  rpc Stop(StopDeploymentRequest) returns (Deployment);
+  rpc Start(StartDeploymentRequest) returns (Deployment);
+  rpc Remove(RemoveDeploymentRequest) returns (RemoveDeploymentResponse);
+  // The last lines of the agent's log.
+  rpc Logs(DeploymentLogsRequest) returns (DeploymentLogsResponse);
+  // Sends a command to the running agent and returns its reply.
+  rpc Call(CallAgentRequest) returns (CallAgentResponse);
+}
+
+message DeployRequest {
+  // Deployment name (lowercase letters, digits, '-').
+  string name = 1;
+  // Absolute path of the agent binary on the server (local callers only, until publishing).
+  string agent_path = 2;
+  string params_json = 3;
+  // "paper" (the only mode until real accounts, M4).
+  string mode = 4;
+  // Feed for paper mode: a dataset replayed as a live feed ("dev" by default).
+  string dataset = 5;
+  // Wall-clock time between bars of the replayed feed (default 1000 ms).
+  uint32 bar_interval_ms = 6;
+}
+
+message Deployment {
+  string name = 1;
+  string agent = 2;
+  string agent_path = 3;
+  string agent_hash = 4;
+  string params_json = 5;
+  string mode = 6;
+  string dataset = 7;
+  uint32 bar_interval_ms = 8;
+  // Desired state: "running" or "stopped".
+  string desired = 9;
+  // Actual state: starting | running | backoff | failed | stopped.
+  string state = 10;
+  uint32 restarts = 11;
+  string last_error = 12;
+  uint64 bars = 13;
+  uint32 pid = 14;
+  // Signed position and equity of the paper portfolio.
+  int64 position = 15;
+  double equity = 16;
+  bool sandboxed = 17;
+  string created_by = 18;
+}
+
+message ListDeploymentsRequest {}
+
+message ListDeploymentsResponse {
+  repeated Deployment deployments = 1;
+}
+
+message GetDeploymentRequest {
+  string name = 1;
+}
+
+message StopDeploymentRequest {
+  string name = 1;
+}
+
+message StartDeploymentRequest {
+  string name = 1;
+}
+
+message RemoveDeploymentRequest {
+  string name = 1;
+}
+
+message RemoveDeploymentResponse {}
+
+message DeploymentLogsRequest {
+  string name = 1;
+  // Default 50, max 1000.
+  uint32 lines = 2;
+}
+
+message DeploymentLogsResponse {
+  repeated string lines = 1;
+}
+
+message CallAgentRequest {
+  string name = 1;
+  string command = 2;
+  string args_json = 3;
+}
+
+message CallAgentResponse {
+  string result_json = 1;
+}

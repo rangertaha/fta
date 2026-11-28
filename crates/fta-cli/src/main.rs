@@ -8,6 +8,7 @@
 
 mod agent;
 mod auth;
+mod deploy;
 mod format;
 mod identity;
 mod mcp;

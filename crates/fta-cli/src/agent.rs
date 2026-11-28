@@ -43,6 +43,61 @@ pub enum AgentCmd {
         #[arg(long)]
         once: bool,
     },
+    /// Run an agent continuously under the server's supervisor (paper mode, until real accounts).
+    Deploy {
+        /// Deployment name.
+        name: String,
+        /// The agent binary.
+        agent: PathBuf,
+        /// A parameter, `name=value` (repeatable).
+        #[arg(long = "param", short = 'p')]
+        params: Vec<String>,
+        /// The feed: a dataset replayed as a live feed (until real feeds, M3).
+        #[arg(long, default_value = "dev")]
+        dataset: String,
+        /// Milliseconds between bars of the replayed feed.
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u32,
+    },
+    /// List deployments.
+    Ls,
+    /// Show one deployment.
+    Status {
+        /// Deployment name.
+        name: String,
+    },
+    /// Stop a deployment (it stays stopped across server restarts).
+    Stop {
+        /// Deployment name.
+        name: String,
+    },
+    /// Start a stopped or failed deployment.
+    Start {
+        /// Deployment name.
+        name: String,
+    },
+    /// Stop and remove a deployment.
+    Rm {
+        /// Deployment name.
+        name: String,
+    },
+    /// Show the last lines of a deployment's agent log.
+    Logs {
+        /// Deployment name.
+        name: String,
+        /// Number of lines.
+        #[arg(long, short = 'n', default_value_t = 50)]
+        lines: u32,
+    },
+    /// Send a command to a running agent: `fta agent call bot status`.
+    Call {
+        /// Deployment name.
+        name: String,
+        /// Command (built-in: status, ping).
+        command: String,
+        /// Arguments, as JSON.
+        args: Option<String>,
+    },
 }
 
 /// The Rust toolchain agent projects use (the SDK's `rust-version`).
@@ -323,6 +378,24 @@ pub async fn run(cmd: AgentCmd, t: &Target) -> Result<ExitCode> {
             params,
             once,
         } => dev(t, dir, dataset, params, once).await,
+        AgentCmd::Deploy {
+            name,
+            agent,
+            params,
+            dataset,
+            interval_ms,
+        } => crate::deploy::deploy(t, name, agent, params, dataset, interval_ms).await,
+        AgentCmd::Ls => crate::deploy::ls(t).await,
+        AgentCmd::Status { name } => crate::deploy::lifecycle(t, "status", name).await,
+        AgentCmd::Stop { name } => crate::deploy::lifecycle(t, "stop", name).await,
+        AgentCmd::Start { name } => crate::deploy::lifecycle(t, "start", name).await,
+        AgentCmd::Rm { name } => crate::deploy::rm(t, name).await,
+        AgentCmd::Logs { name, lines } => crate::deploy::logs(t, name, lines).await,
+        AgentCmd::Call {
+            name,
+            command,
+            args,
+        } => crate::deploy::call(t, name, command, args).await,
     }
 }
 

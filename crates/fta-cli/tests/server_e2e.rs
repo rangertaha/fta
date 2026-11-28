@@ -998,3 +998,198 @@ fn agent_new_then_dev_once() {
 
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+/// Polls `fta agent status <name>` until `pred` holds (or panics after `secs`).
+#[allow(clippy::disallowed_methods)] // A test deadline against a real server process.
+fn wait_deployment(
+    tmp: &Path,
+    ftad: &Path,
+    name: &str,
+    secs: u64,
+    what: &str,
+    pred: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let o = fta(tmp, ftad, &["--json", "agent", "status", name]);
+        let v: serde_json::Value =
+            serde_json::from_str(stdout(&o).trim()).unwrap_or(serde_json::Value::Null);
+        if pred(&v) {
+            return v;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}; last status: {v}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn supervised_deployment_restarts_and_survives_server_restart() {
+    let (Some(ftad), Some(agent)) = (ftad_path(), ref_trend_path()) else {
+        skip("ftad or ref-trend");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let start = |tmp: &Path| {
+        let o = fta_env(
+            tmp,
+            &ftad,
+            "",
+            &[
+                ("FTA_RESTART_BACKOFF_MS", "100"),
+                ("FTA_DEAD_MAN_MS", "1500"),
+            ],
+            &["server", "start"],
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    start(tmp.path());
+
+    let dep = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "agent",
+            "deploy",
+            "bot",
+            agent.to_str().unwrap(),
+            "-p",
+            "fast=5",
+            "-p",
+            "slow=20",
+            "--dataset",
+            "synthetic:bars=500",
+            "--interval-ms",
+            "10",
+        ],
+    );
+    assert!(
+        dep.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dep.stderr)
+    );
+    let v = wait_deployment(tmp.path(), &ftad, "bot", 20, "bars to flow", |v| {
+        v["state"] == "running" && v["bars"].as_u64().unwrap_or(0) > 30
+    });
+    assert_eq!(v["mode"], "paper");
+    assert_eq!(v["desired"], "running");
+
+    // Client → server → agent commands.
+    let ping = fta(
+        tmp.path(),
+        &ftad,
+        &["--json", "agent", "call", "bot", "ping"],
+    );
+    assert_eq!(
+        stdout(&ping).trim(),
+        "\"pong\"",
+        "{}",
+        String::from_utf8_lossy(&ping.stderr)
+    );
+    let status = fta(
+        tmp.path(),
+        &ftad,
+        &["--json", "agent", "call", "bot", "status"],
+    );
+    let s: serde_json::Value = serde_json::from_str(stdout(&status).trim()).unwrap();
+    assert_eq!(s["mode"], "paper");
+    assert_eq!(s["params"]["fast"], 5);
+    let unknown = fta(tmp.path(), &ftad, &["agent", "call", "bot", "nope"]);
+    assert!(!unknown.status.success());
+
+    // Crash the agent: the supervisor restarts it, and the feed continues where it was.
+    let pid = v["pid"].as_u64().unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let after = wait_deployment(tmp.path(), &ftad, "bot", 20, "a restart", |v| {
+        v["restarts"].as_u64().unwrap_or(0) >= 1
+            && v["state"] == "running"
+            && v["pid"].as_u64().unwrap_or(0) != pid
+            && v["pid"] != 0
+    });
+    assert!(
+        after["bars"].as_u64().unwrap() >= v["bars"].as_u64().unwrap(),
+        "the feed does not start over"
+    );
+    assert!(!after["last_error"].as_str().unwrap().is_empty());
+
+    // A hung agent (alive, but not acknowledging) trips the dead-man switch and is replaced.
+    let hung = after["pid"].as_u64().unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-STOP", &hung.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let v = wait_deployment(tmp.path(), &ftad, "bot", 20, "the dead-man switch", |v| {
+        v["restarts"].as_u64().unwrap_or(0) >= 2
+            && v["state"] == "running"
+            && v["pid"].as_u64().unwrap_or(0) != hung
+            && v["pid"] != 0
+    });
+    assert!(
+        v["last_error"].as_str().unwrap().contains("dead-man"),
+        "{v}"
+    );
+
+    // Desired state survives a server restart.
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+    start(tmp.path());
+    wait_deployment(
+        tmp.path(),
+        &ftad,
+        "bot",
+        20,
+        "restore after server restart",
+        |v| v["state"] == "running" && v["bars"].as_u64().unwrap_or(0) > 0,
+    );
+
+    // Stopped stays stopped across restarts.
+    assert!(
+        fta(tmp.path(), &ftad, &["agent", "stop", "bot"])
+            .status
+            .success()
+    );
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+    start(tmp.path());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let v = wait_deployment(tmp.path(), &ftad, "bot", 5, "stopped", |v| {
+        v["state"] == "stopped"
+    });
+    assert_eq!(v["desired"], "stopped");
+
+    let ls = fta(tmp.path(), &ftad, &["--json", "agent", "ls"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(stdout(&ls).trim()).unwrap()["deployments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        fta(tmp.path(), &ftad, &["agent", "rm", "bot"])
+            .status
+            .success()
+    );
+    assert!(
+        !fta(tmp.path(), &ftad, &["agent", "status", "bot"])
+            .status
+            .success()
+    );
+
+    // Every action is audited.
+    let audit = stdout(&fta(tmp.path(), &ftad, &["audit", "ls", "-n", "1000"]));
+    for op in ["deploy.manage", "agent.call", "deploy.restart"] {
+        assert!(audit.contains(op), "audit lacks {op}:\n{audit}");
+    }
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}

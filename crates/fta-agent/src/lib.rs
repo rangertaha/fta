@@ -137,6 +137,33 @@ pub trait Strategy {
     fn on_bar(&mut self, ctx: &mut Ctx, bar: &Bar);
     /// Called when one of this agent's intents is filled.
     fn on_fill(&mut self, _ctx: &mut Ctx, _fill: &Fill) {}
+    /// Handles a command from a client (`fta agent call <name> <command> <json>`). Return `None`
+    /// for commands this strategy doesn't define; the SDK answers `status` and `ping` itself.
+    fn on_command(
+        &mut self,
+        _ctx: &mut Ctx,
+        _name: &str,
+        _args: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value, String>> {
+        None
+    }
+}
+
+/// The SDK's built-in commands.
+fn builtin_command(ctx: &Ctx, name: &str) -> Result<serde_json::Value, String> {
+    match name {
+        "ping" => Ok(serde_json::json!("pong")),
+        "status" => Ok(serde_json::json!({
+            "mode": ctx.mode,
+            "now_ns": ctx.now.raw(),
+            "params": ctx.params,
+            "positions": ctx.positions.iter().map(|(k, v)| (k.to_string(), serde_json::json!(v.to_string()))).collect::<serde_json::Map<_, _>>(),
+            "sdk_version": SDK_VERSION,
+        })),
+        other => Err(format!(
+            "unknown command {other:?} (built-in: status, ping)"
+        )),
+    }
 }
 
 fn bar_from(b: &pb::Bar) -> Result<Bar> {
@@ -250,6 +277,36 @@ async fn session<S: Strategy>(
                         seq: b.seq,
                         intents,
                     })),
+                })
+                .await
+                .map_err(|_| anyhow!("host closed the session"))?;
+            }
+            Some(pb::host_message::Msg::Command(c)) => {
+                let args: serde_json::Value =
+                    serde_json::from_str(&c.args_json).unwrap_or(serde_json::Value::Null);
+                let result = match strategy
+                    .as_mut()
+                    .and_then(|s| s.on_command(&mut ctx, &c.name, &args))
+                {
+                    Some(r) => r,
+                    None => builtin_command(&ctx, &c.name),
+                };
+                let reply = match result {
+                    Ok(v) => pb::CommandReply {
+                        id: c.id,
+                        ok: true,
+                        result_json: v.to_string(),
+                        error: String::new(),
+                    },
+                    Err(e) => pb::CommandReply {
+                        id: c.id,
+                        ok: false,
+                        result_json: String::new(),
+                        error: e,
+                    },
+                };
+                tx.send(pb::AgentMessage {
+                    msg: Some(pb::agent_message::Msg::Reply(reply)),
                 })
                 .await
                 .map_err(|_| anyhow!("host closed the session"))?;

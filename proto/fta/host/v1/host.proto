@@ -15,6 +15,7 @@ message AgentMessage {
     Hello hello = 1;
     BarrierAck ack = 2;
     Log log = 3;
+    CommandReply reply = 4;
   }
 }
 
@@ -25,6 +26,7 @@ message HostMessage {
     Fill fill = 3;
     Barrier barrier = 4;
     Stop stop = 5;
+    Command command = 6;
   }
 }
 
@@ -44,6 +46,28 @@ message Welcome {
   string params_json = 3;
   // Instruments the agent receives, as SYMBOL.VENUE.
   repeated string instruments = 4;
+  // Current positions held for this agent (non-empty when it restarts mid-deployment).
+  repeated Position positions = 5;
+}
+
+message Position {
+  string instrument_id = 1;
+  // Signed quantity, fixed-point scale 1e-9.
+  int64 qty = 2;
+}
+
+// A command from a client (`fta agent call`), relayed by the host. Answer with a CommandReply.
+message Command {
+  uint64 id = 1;
+  string name = 2;
+  string args_json = 3;
+}
+
+message CommandReply {
+  uint64 id = 1;
+  bool ok = 2;
+  string result_json = 3;
+  string error = 4;
 }
 
 // A finished bar. Prices and volume are fixed-point int64 with scale 1e-9.
