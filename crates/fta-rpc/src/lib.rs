@@ -9,6 +9,7 @@
 //! MIT-licensed because agents link it (ADR-0002); it sits in the `adapter` layer because it does
 //! network I/O (ADR-0004 amendment).
 
+pub mod auth;
 pub mod paths;
 pub mod uds;
 

@@ -10,6 +10,11 @@ repository.workspace = true
 [package.metadata.fta]
 layer = "app"
 
+[features]
+default = ["surreal"]
+# Embedded SurrealDB 4.x state store (SurrealKV on disk; in-memory for tests).
+surreal = ["dep:surrealdb"]
+
 [[bin]]
 name = "ftad"
 path = "src/main.rs"
@@ -22,6 +27,8 @@ fta-engine.workspace = true
 fta-proto.workspace = true
 fta-rpc.workspace = true
 fta-spi.workspace = true
+serde_json.workspace = true
+surrealdb = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tonic.workspace = true
@@ -30,6 +37,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 fta-testkit.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

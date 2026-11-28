@@ -5,7 +5,6 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use fta_rpc::api::v1::server_service_client::ServerServiceClient;
 use fta_rpc::api::v1::{ShutdownRequest, StatusRequest, StatusResponse};
-use fta_rpc::tonic::transport::Channel;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
@@ -32,19 +31,22 @@ pub async fn run(cmd: ServerCmd, t: &Target) -> Result<ExitCode> {
     }
 }
 
-async fn client(t: &Target) -> Option<ServerServiceClient<Channel>> {
-    fta_rpc::uds::connect(&t.socket)
-        .await
-        .ok()
-        .map(ServerServiceClient::new)
+async fn client(t: &Target) -> Result<Option<ServerServiceClient<crate::rpc::Ch>>> {
+    Ok(crate::rpc::try_connect(t)
+        .await?
+        .map(|(ch, b)| ServerServiceClient::with_interceptor(ch, b)))
 }
 
-async fn fetch_status(t: &Target) -> Option<StatusResponse> {
-    let mut c = client(t).await?;
-    c.status(StatusRequest {})
+/// `Ok(None)` if no server is listening; an error if the server refused the call.
+async fn fetch_status(t: &Target) -> Result<Option<StatusResponse>> {
+    let Some(mut c) = client(t).await? else {
+        return Ok(None);
+    };
+    let s = c
+        .status(StatusRequest {})
         .await
-        .ok()
-        .map(|r| r.into_inner())
+        .map_err(crate::rpc::status_err)?;
+    Ok(Some(s.into_inner()))
 }
 
 fn status_json(s: &StatusResponse) -> serde_json::Value {
@@ -66,7 +68,7 @@ fn not_running_json(t: &Target) -> serde_json::Value {
 }
 
 async fn status(t: &Target) -> Result<ExitCode> {
-    match fetch_status(t).await {
+    match fetch_status(t).await? {
         Some(s) => {
             if t.json {
                 println!("{}", status_json(&s));
@@ -122,7 +124,7 @@ fn tail(path: &Path, lines: usize) -> String {
 }
 
 async fn start(t: &Target) -> Result<ExitCode> {
-    if let Some(s) = fetch_status(t).await {
+    if let Some(s) = fetch_status(t).await? {
         if t.json {
             println!("{}", status_json(&s));
         } else {
@@ -172,7 +174,7 @@ async fn start(t: &Target) -> Result<ExitCode> {
 
     // Wait up to 10 s for the server to answer.
     for _ in 0..100 {
-        if let Some(s) = fetch_status(t).await {
+        if let Ok(Some(s)) = fetch_status(t).await {
             if t.json {
                 println!("{}", status_json(&s));
             } else {
@@ -201,7 +203,7 @@ async fn start(t: &Target) -> Result<ExitCode> {
 }
 
 async fn stop(t: &Target) -> Result<ExitCode> {
-    let Some(mut c) = client(t).await else {
+    let Some(mut c) = client(t).await? else {
         if t.json {
             println!("{}", not_running_json(t));
         } else {
@@ -213,7 +215,7 @@ async fn stop(t: &Target) -> Result<ExitCode> {
         reason: "fta server stop".into(),
     })
     .await
-    .context("asking ftad to shut down")?;
+    .map_err(crate::rpc::status_err)?;
     // Wait up to 10 s for the socket to disappear (the server removes it on exit).
     for _ in 0..100 {
         if !t.socket.exists() {

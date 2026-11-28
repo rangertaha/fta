@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-const PROTOS: &[&str] = &["fta/api/v1/server.proto"];
+const PROTOS: &[&str] = &["fta/api/v1/server.proto", "fta/api/v1/identity.proto"];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proto");
