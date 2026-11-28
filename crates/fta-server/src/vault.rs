@@ -159,7 +159,12 @@ impl<K: KvStore, C: Clock> Vault<K, C> {
     }
 
     /// Writes a new version of an internal secret (no reserved-path check).
-    async fn store_internal(&self, path: &str, value: &[u8], by: &str) -> Result<(), Status> {
+    pub(crate) async fn store_internal(
+        &self,
+        path: &str,
+        value: &[u8],
+        by: &str,
+    ) -> Result<(), Status> {
         let kek = self.unsealed_kek().await?;
         let mut record = self.record_of(path).await?.unwrap_or(SecretRecord {
             path: path.to_owned(),
@@ -190,7 +195,10 @@ impl<K: KvStore, C: Clock> Vault<K, C> {
     }
 
     /// Reads the current version of an internal secret.
-    async fn load_internal(&self, path: &str) -> Result<Option<Secret<Vec<u8>>>, Status> {
+    pub(crate) async fn load_internal(
+        &self,
+        path: &str,
+    ) -> Result<Option<Secret<Vec<u8>>>, Status> {
         let kek = self.unsealed_kek().await?;
         let Some(record) = self.record_of(path).await? else {
             return Ok(None);

@@ -75,6 +75,16 @@ pub(crate) struct ServerApi<K: KvStore, C: Clock> {
     pub shutdown: watch::Sender<bool>,
 }
 
+impl<K: KvStore, C: Clock> Clone for ServerApi<K, C> {
+    fn clone(&self) -> Self {
+        Self {
+            info: self.info.clone(),
+            id: self.id.clone(),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl<K: KvStore + 'static, C: Clock + 'static> ServerService for ServerApi<K, C> {
     async fn status(
@@ -120,6 +130,14 @@ impl<K: KvStore + 'static, C: Clock + 'static> ServerService for ServerApi<K, C>
 /// `fta.api.v1.PrincipalService`.
 pub(crate) struct PrincipalApi<K: KvStore, C: Clock> {
     pub id: Arc<Identity<K, C>>,
+}
+
+impl<K: KvStore, C: Clock> Clone for PrincipalApi<K, C> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -246,6 +264,14 @@ impl<K: KvStore + 'static, C: Clock + 'static> PrincipalService for PrincipalApi
 /// `fta.api.v1.AuditService`.
 pub(crate) struct AuditApi<K: KvStore, C: Clock> {
     pub id: Arc<Identity<K, C>>,
+}
+
+impl<K: KvStore, C: Clock> Clone for AuditApi<K, C> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+        }
+    }
 }
 
 #[tonic::async_trait]

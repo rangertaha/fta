@@ -53,6 +53,7 @@ fn config(root: &Path) -> Config {
             t: 1,
             p: 1,
         },
+        listen: None,
     }
 }
 

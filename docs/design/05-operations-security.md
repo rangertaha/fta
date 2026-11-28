@@ -47,6 +47,21 @@
   - runtime leases to workloads and replication across nodes (M4/M5a);
   - external secret stores (M8).
 
+### 6.1.2 Remote access as implemented (M1d)
+- **`fta remote init`** (admin, human-only, vault unsealed) creates:
+  - an ECDSA P-256 **CA**, whose key is stored **in the vault** (`fta/pki/ca-key`), so certificates can only be issued while unsealed;
+  - a **server certificate** for the given names, written with its key to `<data>/tls/` (0600). The key is on disk on purpose: a rebooted, **sealed** server must still accept connections so it can be **unsealed remotely**.
+- **`ftad --listen <addr>`** (or `FTA_LISTEN`) serves the same API over **mTLS**. Client certificates must chain to the cluster CA.
+- **Remote identity**:
+  - a remote caller is the principal registered for its certificate's **SHA-256 fingerprint**, looked up on every request, so **`fta remote revoke` is immediate**, with no CRLs;
+  - over TCP there's no local-owner fallback and no tokens;
+  - 2FA step-up and the AI rules apply unchanged.
+- **Client**:
+  - `fta remote issue <principal> --out bundle.json` (0600; it contains the private key);
+  - `fta remote add <name> --addr host:port --bundle bundle.json` stores a profile in `~/.config/fta/remotes/<name>/` (0700/0600);
+  - `fta --remote <name> …` (or `FTA_REMOTE`) runs any command against that server. `server start` is refused remotely.
+- **Implementation notes**: rustls with the `ring` provider, installed explicitly because several providers are compiled in. Fingerprints use SHA-256 of the DER certificate.
+
 ### 6.2 Observability (from M1)
 - **OpenTelemetry traces** for agent → order manager → Raft → gateway → broker, and for client → server → agent.
 - **Prometheus metrics**: feed lag, order round-trip time, Raft commit latency, lease renewals, gateway error rates, agent CPU and memory, job queue depth.

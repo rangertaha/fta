@@ -23,6 +23,7 @@ fn config(root: &Path, data: &str) -> Config {
             t: 1,
             p: 1,
         },
+        listen: None,
     }
 }
 

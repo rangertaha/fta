@@ -124,6 +124,11 @@ fn tail(path: &Path, lines: usize) -> String {
 }
 
 async fn start(t: &Target) -> Result<ExitCode> {
+    if let Some(r) = &t.remote {
+        bail!(
+            "`fta server start` runs ftad on this machine; start the server on remote {r} with its service manager (e.g. systemd)"
+        );
+    }
     if let Some(s) = fetch_status(t).await? {
         if t.json {
             println!("{}", status_json(&s));
@@ -216,6 +221,17 @@ async fn stop(t: &Target) -> Result<ExitCode> {
     })
     .await
     .map_err(crate::rpc::status_err)?;
+    if let Some(r) = &t.remote {
+        if t.json {
+            println!(
+                "{}",
+                serde_json::json!({ "shutdown_requested": true, "remote": r })
+            );
+        } else {
+            println!("asked remote {r} to shut down");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     // Wait up to 10 s for the socket to disappear (the server removes it on exit).
     for _ in 0..100 {
         if !t.socket.exists() {

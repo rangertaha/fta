@@ -460,3 +460,147 @@ fn two_factor_step_up() {
 
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+#[test]
+fn remote_profile_over_mtls() {
+    let Some(ftad) = ftad_path() else {
+        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let cfg = cfg_dir.to_str().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    let bundle = tmp.path().join("bundle.json");
+
+    // Server side, locally.
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+    let init = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "vault",
+            "init",
+            "--shares",
+            "3",
+            "--threshold",
+            "2",
+        ],
+    );
+    let shares: Vec<String> = serde_json::from_str::<serde_json::Value>(stdout(&init).trim())
+        .unwrap()["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect();
+    let rinit = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "remote",
+            "init",
+            "--name",
+            "localhost",
+            "--name",
+            "127.0.0.1",
+        ],
+    );
+    assert!(
+        rinit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rinit.stderr)
+    );
+    let me: serde_json::Value =
+        serde_json::from_str(stdout(&fta(tmp.path(), &ftad, &["--json", "whoami"])).trim())
+            .unwrap();
+    let owner = me["principal"]["name"].as_str().unwrap().to_owned();
+    let issue = fta(
+        tmp.path(),
+        &ftad,
+        &["remote", "issue", &owner, "--out", bundle.to_str().unwrap()],
+    );
+    assert!(
+        issue.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issue.stderr)
+    );
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&bundle).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600, "the bundle holds a private key");
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+
+    // Restart with the mTLS listener: it comes back sealed.
+    let start = fta_env(
+        tmp.path(),
+        &ftad,
+        "",
+        &[("FTA_LISTEN", &addr)],
+        &["server", "start"],
+    );
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    // Laptop side: save the profile, then use --remote.
+    let add = fta_env(
+        tmp.path(),
+        &ftad,
+        "",
+        &[("FTA_CONFIG_DIR", cfg)],
+        &[
+            "remote",
+            "add",
+            "prod",
+            "--addr",
+            &addr,
+            "--bundle",
+            bundle.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let remote = |input: &str, args: &[&str]| {
+        let mut full = vec!["--remote", "prod"];
+        full.extend_from_slice(args);
+        fta_env(tmp.path(), &ftad, input, &[("FTA_CONFIG_DIR", cfg)], &full)
+    };
+    let who = remote("", &["whoami"]);
+    assert!(
+        stdout(&who).contains("via certificate"),
+        "{} {}",
+        stdout(&who),
+        String::from_utf8_lossy(&who.stderr)
+    );
+    assert!(stdout(&remote("", &["vault", "status"])).contains("SEALED"));
+    let unseal = remote(
+        &format!("{}\n{}\n", shares[1], shares[2]),
+        &["vault", "unseal", "--stdin"],
+    );
+    assert!(
+        unseal.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unseal.stderr)
+    );
+    assert!(stdout(&remote("", &["vault", "status"])).contains("unsealed"));
+    let start_remote = remote("", &["server", "start"]);
+    assert!(!start_remote.status.success());
+    assert!(stdout(&remote("", &["remote", "certs"])).contains(&owner));
+
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}

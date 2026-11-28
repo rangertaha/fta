@@ -48,6 +48,20 @@ pub enum AuthenticatedBy {
     LocalOwner,
     /// A bearer token.
     Token,
+    /// A client certificate (remote mTLS).
+    Certificate,
+}
+
+/// Key prefix mapping a client certificate fingerprint to its principal.
+pub const CERT: &str = "remote/cert/";
+
+/// A registered client certificate.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CertRecord {
+    /// The principal the certificate authenticates.
+    pub principal: String,
+    /// When it was issued.
+    pub issued_at: Nanos,
 }
 
 impl AuthenticatedBy {
@@ -56,6 +70,7 @@ impl AuthenticatedBy {
         match self {
             Self::LocalOwner => "local-owner",
             Self::Token => "token",
+            Self::Certificate => "certificate",
         }
     }
 }
@@ -211,16 +226,50 @@ impl<K: KvStore, C: Clock> Identity<K, C> {
         }
     }
 
-    /// Identifies the caller (see module docs).
+    /// A remote caller: identified only by its client certificate's fingerprint, looked up on
+    /// every request (so revocation is immediate).
+    async fn identify_remote<T>(
+        &self,
+        req: &Request<T>,
+    ) -> Result<(Principal, AuthenticatedBy), Status> {
+        let certs = req.peer_certs().ok_or_else(|| {
+            Status::unauthenticated("remote callers must present a client certificate")
+        })?;
+        let leaf = certs
+            .first()
+            .ok_or_else(|| Status::unauthenticated("empty client certificate chain"))?;
+        let fp = crate::pki::fingerprint_der(leaf.as_ref());
+        let rec = self
+            .kv
+            .get(format!("{CERT}{fp}").as_bytes())
+            .await
+            .map_err(store_err)?
+            .ok_or_else(|| {
+                Status::unauthenticated("client certificate is not registered or was revoked")
+            })?;
+        let rec: CertRecord = serde_json::from_slice(&rec).map_err(store_err)?;
+        let p = self
+            .principal(&rec.principal)
+            .await?
+            .ok_or_else(|| Status::unauthenticated("certificate's principal no longer exists"))?;
+        Ok((p, AuthenticatedBy::Certificate))
+    }
+
+    /// Looks up a principal by name.
+    pub async fn get_principal(&self, name: &str) -> Result<Option<Principal>, Status> {
+        self.principal(name).await
+    }
+
+    /// Identifies the caller (see module docs): Unix-socket callers by peer uid plus token or
+    /// local owner; remote callers by client certificate.
     pub async fn identify<T>(
         &self,
         req: &Request<T>,
     ) -> Result<(Principal, AuthenticatedBy), Status> {
-        let uid = req
-            .extensions()
-            .get::<UdsConnectInfo>()
-            .and_then(|info| info.peer_cred)
-            .map(|cred| cred.uid());
+        let Some(uds) = req.extensions().get::<UdsConnectInfo>() else {
+            return self.identify_remote(req).await;
+        };
+        let uid = uds.peer_cred.map(|cred| cred.uid());
         match uid {
             Some(uid) if uid == self.data_dir_uid => {}
             Some(uid) => {
