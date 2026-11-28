@@ -16,3 +16,8 @@ The design defines about 56 logical modules (`docs/design/07-modules.md`). Creat
 
 ## Consequences
 The boundaries stay the same, with far less overhead. A split is a mechanical refactor, because the modules already respect the ports-and-adapters boundaries.
+
+## Amendment (2026-11-28, M0)
+The internal **port traits** (`Clock`, `BlobStore`, `KvStore`, …) live in **`fta-spi`** (MIT, layer `interface`), not in `fta-engine`. Two reasons:
+- `fta-testkit` is MIT and must implement fakes for the ports, so the ports can't sit in an AGPL crate;
+- domain logic in `fta-engine` is sans-IO and never uses ports; only services in `fta-server` do.

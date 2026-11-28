@@ -1,0 +1,8 @@
+# Domain code must not read wall-clock time; use the `Clock` port (fta-spi).
+# Crates that are allowed to (fta-server's SystemClock adapter) opt out locally.
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "use the fta_spi::ports::Clock port" },
+  { path = "std::time::Instant::now", reason = "use the fta_spi::ports::Clock port" },
+]
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

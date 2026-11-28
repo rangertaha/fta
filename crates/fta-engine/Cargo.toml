@@ -1,0 +1,18 @@
+[package]
+name = "fta-engine"
+description = "fta domain logic: sans-IO state machines (orders, risk, simulation, leases, gates, evaluation, allocation)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-or-later"
+repository.workspace = true
+
+[package.metadata.fta]
+layer = "domain"
+
+[dependencies]
+fta-core.workspace = true
+fta-ta.workspace = true
+
+[lints]
+workspace = true

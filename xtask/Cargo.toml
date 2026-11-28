@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+description = "fta repository tasks: layer and license checks, crate generators, affected-crate detection."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+publish = false
+
+[package.metadata.fta]
+layer = "tool"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+# M0 dependency spike (ADR-0005): do these build together, and at which versions?
+# Not a workspace member. Build with: cargo build --manifest-path spikes/deps/Cargo.toml
+[package]
+name = "fta-spike-deps"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+datafusion = "55"
+deltalake = { version = "1.1", features = ["datafusion"] }
+arrow = "59"
+surrealdb = { version = "4.0", default-features = false, features = ["kv-surrealkv", "kv-mem"] }
+openraft = "0.10"
+quinn = "0.11"
+wasmtime = "51"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+tempfile = "3"
+url = "2"

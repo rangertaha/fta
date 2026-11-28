@@ -1,0 +1,19 @@
+[package]
+name = "fta-agent"
+description = "fta agent SDK: build trading agents that run on fta servers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+
+[package.metadata.fta]
+layer = "app"
+
+[dependencies]
+fta-core.workspace = true
+fta-proto.workspace = true
+fta-ta.workspace = true
+
+[lints]
+workspace = true
