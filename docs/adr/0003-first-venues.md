@@ -21,3 +21,8 @@ Plugins are written against the Coinbase and Kraken APIs first. Examples in the 
 - **Kraken Spot**: there is no self-service sandbox; a **UAT environment is available on request** through an account manager. **Action**: request UAT access before M4 for order-path tests.
 - **Kraken Futures demo** (`demo-futures.kraken.com`): the developer docs describe it as self-service, but a support article says it was shut down and access now goes through the API team. **Action**: verify when the Kraken plugin starts. It is not on the critical path.
 - **Consequence**: this confirms the paper-trading decision. Sandboxes are used for **contract tests of the broker plugins**, not for paper trading.
+
+## Amendment (2026-11-28): Massive as the first historical-data provider
+- **Massive** (formerly Polygon.io) **flat files** are the first *historical* provider, ahead of Coinbase and Kraken history. They give bulk daily files for US stocks, global crypto, forex and US indices (one gzipped CSV per dataset per day, from an S3-compatible bucket), which is the fastest way to give backtests years of real data.
+- Coinbase and Kraken remain the first venues for **live feeds and execution**. Their historical clients follow.
+- Massive's aggregates are consolidated across venues, so they get their own venue codes (`AAPL.US`, `BTC-USD.CRYPTO`, `EUR-USD.FX`, `SPX.INDEX`). They are never confused with a single exchange's prices (`BTC-USD.COINBASE`).

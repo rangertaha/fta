@@ -23,6 +23,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 fta-core.workspace = true
+fta-data.workspace = true
 fta-engine.workspace = true
 fta-proto.workspace = true
 fta-rpc.workspace = true

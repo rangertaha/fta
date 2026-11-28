@@ -3,6 +3,7 @@
 
 use crate::clock::SystemClock;
 use crate::config::Config;
+use crate::data::{Data, DataApi};
 use crate::identity::Identity;
 use crate::lock::DataDirLock;
 use crate::remote::{RemoteApi, TlsFiles};
@@ -13,6 +14,7 @@ use crate::vault::{Vault, VaultApi};
 use anyhow::{Context, Result, bail};
 use fta_rpc::api::v1::audit_service_server::AuditServiceServer;
 use fta_rpc::api::v1::auth_service_server::AuthServiceServer;
+use fta_rpc::api::v1::data_service_server::DataServiceServer;
 use fta_rpc::api::v1::deployment_service_server::DeploymentServiceServer;
 use fta_rpc::api::v1::principal_service_server::PrincipalServiceServer;
 use fta_rpc::api::v1::remote_service_server::RemoteServiceServer;
@@ -136,6 +138,7 @@ struct Services<K: KvStore, C: Clock> {
     remote: RemoteApi<K, C>,
     runs: RunApi<K, C>,
     deployments: DeploymentApi<K, C>,
+    data: DataApi<K, C>,
 }
 
 impl<K: KvStore + 'static, C: Clock + 'static> Services<K, C> {
@@ -150,6 +153,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Services<K, C> {
             .add_service(RemoteServiceServer::new(self.remote.clone()))
             .add_service(RunServiceServer::new(self.runs.clone()))
             .add_service(DeploymentServiceServer::new(self.deployments.clone()))
+            .add_service(DataServiceServer::new(self.data.clone()))
     }
 }
 
@@ -242,6 +246,12 @@ where
         agent_socket_dir.clone(),
         sandbox.clone(),
     ));
+    let data = Arc::new(Data::new(
+        id.clone(),
+        kv.clone(),
+        vault.0.clone(),
+        &config.data_dir,
+    ));
     let services = Services {
         server: server_api,
         principals: PrincipalApi { id: id.clone() },
@@ -262,6 +272,7 @@ where
             sandbox,
         },
         deployments: DeploymentApi(supervisor.clone()),
+        data: DataApi(data.clone()),
     };
     drop(vault);
     let remote = bind_remote(&config).await?;
@@ -302,6 +313,8 @@ where
             shutdown_rx.clone(),
         ));
     }
+    let data_worker = tokio::spawn(data.clone().worker(shutdown_rx.clone()));
+    drop(data);
     if let Err(e) = supervisor.restore().await {
         tracing::error!(error = %e.message(), "restoring deployments");
     }
@@ -327,6 +340,7 @@ where
         };
         let (local, remote) = tokio::join!(local, remote);
         supervisor.shutdown().await;
+        let _ = data_worker.await;
         drop(supervisor);
         let _ = fs::remove_file(&cleanup_path);
         drop(id);

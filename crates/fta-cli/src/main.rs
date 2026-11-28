@@ -8,6 +8,7 @@
 
 mod agent;
 mod auth;
+mod data;
 mod deploy;
 mod format;
 mod identity;
@@ -71,6 +72,9 @@ enum Command {
     /// Remote access over mTLS: set up, issue client certificates, manage profiles.
     #[command(subcommand)]
     Remote(remote::RemoteCmd),
+    /// Historical data: providers, backfill into the server's lake, coverage, bars.
+    #[command(subcommand)]
+    Data(data::DataCmd),
     /// Create agent projects and run the inner loop (`fta agent new`, `fta agent dev`).
     #[command(subcommand)]
     Agent(agent::AgentCmd),
@@ -154,6 +158,7 @@ async fn main() -> ExitCode {
             Command::Mcp { as_owner } => mcp::run(&target, as_owner).await,
             Command::Test(a) => runs::test(a, &target).await,
             Command::Agent(cmd) => agent::run(cmd, &target).await,
+            Command::Data(cmd) => data::run(cmd, &target).await,
             Command::Runs(cmd) => runs::runs(cmd, &target).await,
         }
     }

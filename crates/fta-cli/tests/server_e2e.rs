@@ -1193,3 +1193,178 @@ fn supervised_deployment_restarts_and_survives_server_restart() {
     }
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+/// Writes a Massive-shaped flat-files mirror: `days` of stocks-day files for AAPL and MSFT.
+fn massive_mirror(dir: &Path, days: usize) -> (String, String) {
+    use std::io::Write;
+    let day0 = 1_704_153_600i64; // 2024-01-02 00:00 UTC
+    let mut price = 100.0f64;
+    let mut dates = Vec::new();
+    for i in 0..days {
+        let secs = day0 + i as i64 * 86_400;
+        let date = {
+            let o = Command::new("date")
+                .args(["-u", "-d", &format!("@{secs}"), "+%Y-%m-%d"])
+                .output()
+                .unwrap();
+            String::from_utf8(o.stdout).unwrap().trim().to_owned()
+        };
+        // A deterministic wave with drift, so a trend follower trades.
+        price *= 1.0 + 0.02 * ((i as f64) / 9.0).sin() + 0.001;
+        let p = dir.join(format!(
+            "us_stocks_sip/day_aggs_v1/{}/{}",
+            &date[..4],
+            &date[5..7]
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        let ts = secs * 1_000_000_000;
+        let body = format!(
+            "ticker,volume,open,close,high,low,window_start,transactions\nAAPL,1000,{o:.4},{c:.4},{h:.4},{l:.4},{ts},10\nMSFT,500,2,2.5,3,1,{ts},5\n",
+            o = price * 0.995,
+            c = price,
+            h = price * 1.01,
+            l = price * 0.99
+        );
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(body.as_bytes()).unwrap();
+        std::fs::write(p.join(format!("{date}.csv.gz")), e.finish().unwrap()).unwrap();
+        dates.push(date);
+    }
+    (dates[0].clone(), dates[days - 1].clone())
+}
+
+#[test]
+fn massive_backfill_then_backtest_on_lake_data() {
+    let (Some(ftad), Some(agent)) = (ftad_path(), ref_trend_path()) else {
+        skip("ftad or ref-trend");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let (first, last) = massive_mirror(&bucket, 200);
+    let endpoint = format!("file://{}", bucket.display());
+    let o = fta_env(
+        tmp.path(),
+        &ftad,
+        "",
+        &[("FTA_MASSIVE_ENDPOINT", &endpoint)],
+        &["server", "start"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let providers = fta(tmp.path(), &ftad, &["--json", "data", "providers"]);
+    let p: serde_json::Value = serde_json::from_str(stdout(&providers).trim()).unwrap();
+    assert_eq!(p["providers"][0]["name"], "massive");
+    assert_eq!(
+        p["providers"][0]["configured"], true,
+        "a file:// mirror needs no credentials"
+    );
+
+    let sync = |extra: &[&str]| {
+        let mut args = vec![
+            "--json",
+            "data",
+            "sync",
+            "massive",
+            "stocks-day",
+            "--from",
+            &first,
+            "--to",
+            &last,
+        ];
+        args.extend_from_slice(extra);
+        let o = fta(tmp.path(), &ftad, &args);
+        assert!(
+            o.status.success(),
+            "{}\n{}",
+            stdout(&o),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_str::<serde_json::Value>(stdout(&o).trim().lines().last().unwrap())
+            .unwrap()
+    };
+    let j = sync(&["--instruments", "AAPL.US"]);
+    assert_eq!(j["state"], "done", "{j}");
+    assert_eq!(
+        (
+            j["files_total"].as_u64(),
+            j["files_done"].as_u64(),
+            j["bars"].as_u64()
+        ),
+        (Some(200), Some(200), Some(200))
+    );
+
+    // Re-running skips every covered day.
+    let j = sync(&["--instruments", "AAPL.US"]);
+    assert_eq!(
+        (j["files_done"].as_u64(), j["files_skipped"].as_u64()),
+        (Some(0), Some(200))
+    );
+
+    let cov = fta(tmp.path(), &ftad, &["--json", "data", "coverage"]);
+    let c: serde_json::Value = serde_json::from_str(stdout(&cov).trim()).unwrap();
+    let e = &c["coverage"][0];
+    assert_eq!(
+        (
+            e["interval"].as_str(),
+            e["venue"].as_str(),
+            e["days"].as_i64(),
+            e["instruments"].as_i64()
+        ),
+        (Some("1d"), Some("US"), Some(200), Some(1))
+    );
+    assert_eq!(
+        (e["first"].as_str(), e["last"].as_str()),
+        (Some(first.as_str()), Some(last.as_str()))
+    );
+
+    let bars = fta(
+        tmp.path(),
+        &ftad,
+        &["--json", "data", "bars", "AAPL.US", "1d", "-n", "5"],
+    );
+    let b: serde_json::Value = serde_json::from_str(stdout(&bars).trim()).unwrap();
+    assert_eq!(b["total"], 200);
+    assert_eq!(b["bars"].as_array().unwrap().len(), 5);
+
+    // Backtest the agent on the backfilled bars.
+    let dataset = format!("lake:AAPL.US:1d:{first}..{last}");
+    let t = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "test",
+            agent.to_str().unwrap(),
+            "--dataset",
+            &dataset,
+            "-p",
+            "fast=5",
+            "-p",
+            "slow=20",
+        ],
+    );
+    assert!(t.status.success(), "{}", String::from_utf8_lossy(&t.stderr));
+    let r: serde_json::Value = serde_json::from_str(stdout(&t).trim()).unwrap();
+    assert_eq!(r["metrics"]["bars"], 200);
+    assert_eq!(r["dataset"], dataset);
+    assert!(r["metrics"]["fills"].as_u64().unwrap() > 0, "{r}");
+
+    // An empty range is a clear error.
+    let none = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "test",
+            agent.to_str().unwrap(),
+            "--dataset",
+            "lake:MSFT.US:1d:2024-01-01..2024-12-31",
+        ],
+    );
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("backfill first"));
+
+    let audit = stdout(&fta(tmp.path(), &ftad, &["audit", "ls", "-n", "200"]));
+    assert!(audit.contains("data.sync"), "{audit}");
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}

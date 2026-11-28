@@ -15,6 +15,7 @@ mod agent_host;
 pub mod clock;
 pub mod config;
 pub mod daemon;
+pub mod data;
 pub mod identity;
 pub mod lock;
 pub mod metrics;

@@ -15,6 +15,7 @@ use anyhow::{Result, bail};
 use fta_engine::auth::Op;
 use fta_rpc::api::v1 as pb;
 use fta_rpc::api::v1::audit_service_client::AuditServiceClient;
+use fta_rpc::api::v1::data_service_client::DataServiceClient;
 use fta_rpc::api::v1::deployment_service_client::DeploymentServiceClient;
 use fta_rpc::api::v1::principal_service_client::PrincipalServiceClient;
 use fta_rpc::api::v1::remote_service_client::RemoteServiceClient;
@@ -136,6 +137,30 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "args": { "description": "Command arguments (any JSON)." } },
                 "required": ["name", "command"], "additionalProperties": false }),
         ),
+        Op::DataSync => (
+            "Backfill historical bars from a provider into this server's lake (developer or operator role). Runs in the background, resumable; re-runs skip covered days. Returns the job; poll data_read with jobs: true. Providers: massive (datasets stocks-day, stocks-minute, crypto-day, crypto-minute, forex-day, forex-minute, indices-day, indices-minute). Set cancel to a job id to cancel it instead.",
+            json!({ "type": "object", "properties": {
+                "provider": { "type": "string", "default": "massive" },
+                "dataset": { "type": "string" },
+                "from": { "type": "string", "description": "YYYY-MM-DD" },
+                "to": { "type": "string", "description": "YYYY-MM-DD (default today)" },
+                "instruments": { "type": "array", "items": { "type": "string" }, "description": "SYMBOL.VENUE, e.g. AAPL.US, BTC-USD.CRYPTO, EUR-USD.FX, SPX.INDEX; omit for all." },
+                "force": { "type": "boolean", "default": false },
+                "cancel": { "type": "string", "description": "A job id to cancel." } },
+                "additionalProperties": false }),
+        ),
+        Op::DataRead => (
+            "Read historical data on this server: lake coverage (default), backfill jobs (jobs: true), providers (providers: true), or bars of one instrument (instrument + interval, optional from/to, limit). Backtest on lake data with dataset \"lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>\".",
+            json!({ "type": "object", "properties": {
+                "jobs": { "type": "boolean" },
+                "providers": { "type": "boolean" },
+                "instrument": { "type": "string" },
+                "interval": { "type": "string", "enum": ["1m", "1h", "1d"], "default": "1d" },
+                "from": { "type": "string" },
+                "to": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100 } },
+                "additionalProperties": false }),
+        ),
         // Human-only operations have no tool (see `tool_name`).
         _ => ("", no_args()),
     }
@@ -162,6 +187,7 @@ struct Clients {
     remote: RemoteServiceClient<Ch>,
     runs: RunServiceClient<Ch>,
     deployments: DeploymentServiceClient<Ch>,
+    data: DataServiceClient<Ch>,
 }
 
 impl Clients {
@@ -174,7 +200,8 @@ impl Clients {
             secrets: SecretServiceClient::with_interceptor(ch.clone(), b.clone()),
             remote: RemoteServiceClient::with_interceptor(ch.clone(), b.clone()),
             runs: RunServiceClient::with_interceptor(ch.clone(), b.clone()),
-            deployments: DeploymentServiceClient::with_interceptor(ch, b),
+            deployments: DeploymentServiceClient::with_interceptor(ch.clone(), b.clone()),
+            data: DataServiceClient::with_interceptor(ch, b),
         }
     }
 }
@@ -427,6 +454,108 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                 .map_err(e)?
                 .into_inner();
             serde_json::from_str(&r.result_json).unwrap_or(Value::String(r.result_json))
+        }
+        Op::DataSync => {
+            if let Some(id) = str_arg(args, "cancel") {
+                let j = c
+                    .data
+                    .cancel_job(pb::CancelJobRequest { id: id.to_owned() })
+                    .await
+                    .map_err(e)?
+                    .into_inner();
+                return Ok(crate::data::job_json(&j));
+            }
+            let instruments = args
+                .get("instruments")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let j = c
+                .data
+                .sync(pb::SyncRequest {
+                    provider: str_arg(args, "provider").unwrap_or("massive").to_owned(),
+                    dataset: str_arg(args, "dataset")
+                        .ok_or("missing required argument: dataset")?
+                        .to_owned(),
+                    from: str_arg(args, "from")
+                        .ok_or("missing required argument: from")?
+                        .to_owned(),
+                    to: str_arg(args, "to")
+                        .map(str::to_owned)
+                        .unwrap_or_else(crate::data::today),
+                    instruments,
+                    force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
+                })
+                .await
+                .map_err(e)?
+                .into_inner();
+            crate::data::job_json(&j)
+        }
+        Op::DataRead => {
+            if args.get("jobs").and_then(Value::as_bool).unwrap_or(false) {
+                let jobs = c
+                    .data
+                    .jobs(pb::JobsRequest { limit: 20 })
+                    .await
+                    .map_err(e)?
+                    .into_inner()
+                    .jobs;
+                return Ok(
+                    json!({ "jobs": jobs.iter().map(crate::data::job_json).collect::<Vec<_>>() }),
+                );
+            }
+            if args
+                .get("providers")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let ps = c
+                    .data
+                    .providers(pb::ProvidersRequest {})
+                    .await
+                    .map_err(e)?
+                    .into_inner()
+                    .providers;
+                return Ok(json!({ "providers": ps.iter().map(|p| json!({
+                    "name": p.name, "configured": p.configured,
+                    "datasets": p.datasets.iter().map(|d| json!({ "name": d.name, "interval": d.interval, "venue": d.venue })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>() }));
+            }
+            match str_arg(args, "instrument") {
+                Some(i) => {
+                    let interval = str_arg(args, "interval").unwrap_or("1d");
+                    let r = c
+                        .data
+                        .bars(pb::BarsRequest {
+                            instrument_id: i.to_owned(),
+                            interval: interval.to_owned(),
+                            from: str_arg(args, "from").unwrap_or_default().to_owned(),
+                            to: str_arg(args, "to").unwrap_or_default().to_owned(),
+                            limit: args
+                                .get("limit")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(100)
+                                .clamp(1, 5000) as u32,
+                        })
+                        .await
+                        .map_err(e)?
+                        .into_inner();
+                    crate::data::bars_json(i, interval, &r)
+                }
+                None => crate::data::coverage_json(
+                    &c.data
+                        .coverage(pb::CoverageRequest {})
+                        .await
+                        .map_err(e)?
+                        .into_inner()
+                        .entries,
+                ),
+            }
         }
         Op::RunRead => match str_arg(args, "run_id") {
             Some(id) => crate::runs::report_json(

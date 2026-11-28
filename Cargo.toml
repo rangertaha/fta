@@ -28,11 +28,14 @@ fta-rpc = { path = "crates/fta-rpc" }
 
 # External (versions settled by the M0 dependency spike, ADR-0005)
 anyhow = "1"
+flate2 = "1"
+futures = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
 pollster = "0.4"
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+fta-data = { path = "crates/fta-data" }
 sha2 = "0.11"
 thiserror = "2"
 

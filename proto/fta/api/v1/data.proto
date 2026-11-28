@@ -1,0 +1,122 @@
+// fta client API: historical data, backfill from providers into the server's lake (fta.api.v1).
+syntax = "proto3";
+
+package fta.api.v1;
+
+service DataService {
+  // Providers and their datasets.
+  rpc Providers(ProvidersRequest) returns (ProvidersResponse);
+  // Starts a backfill job (runs in the background; resumes after a server restart).
+  rpc Sync(SyncRequest) returns (SyncJob);
+  // Backfill jobs, newest first.
+  rpc Jobs(JobsRequest) returns (JobsResponse);
+  rpc CancelJob(CancelJobRequest) returns (SyncJob);
+  // What the lake holds.
+  rpc Coverage(CoverageRequest) returns (CoverageResponse);
+  // Bars of one instrument from the lake.
+  rpc Bars(BarsRequest) returns (BarsResponse);
+}
+
+message ProvidersRequest {}
+
+message ProviderInfo {
+  string name = 1;
+  repeated DatasetInfo datasets = 2;
+  // Whether credentials are present in the vault (or not needed for this endpoint).
+  bool configured = 3;
+  string endpoint = 4;
+}
+
+message DatasetInfo {
+  string name = 1;
+  string interval = 2;
+  // Venue code of its instruments, e.g. "US" for AAPL.US.
+  string venue = 3;
+  string source = 4;
+}
+
+message ProvidersResponse {
+  repeated ProviderInfo providers = 1;
+}
+
+message SyncRequest {
+  string provider = 1;
+  string dataset = 2;
+  // YYYY-MM-DD, inclusive.
+  string from = 3;
+  string to = 4;
+  // SYMBOL.VENUE; empty means every instrument in the files.
+  repeated string instruments = 5;
+  // Re-import days that are already covered.
+  bool force = 6;
+}
+
+message SyncJob {
+  string id = 1;
+  SyncRequest request = 2;
+  // queued | running | done | failed | cancelled
+  string state = 3;
+  string error = 4;
+  uint64 files_total = 5;
+  uint64 files_done = 6;
+  uint64 files_skipped = 7;
+  uint64 bars = 8;
+  uint64 rejected = 9;
+  uint64 bytes = 10;
+  string current = 11;
+  string created_by = 12;
+  int64 created_at_ns = 13;
+}
+
+message JobsRequest {
+  // Default 20, max 200.
+  uint32 limit = 1;
+}
+
+message JobsResponse {
+  repeated SyncJob jobs = 1;
+}
+
+message CancelJobRequest {
+  string id = 1;
+}
+
+message CoverageRequest {}
+
+message CoverageEntry {
+  string interval = 1;
+  string venue = 2;
+  string first = 3;
+  string last = 4;
+  int64 days = 5;
+  int64 instruments = 6;
+  int64 bars = 7;
+}
+
+message CoverageResponse {
+  repeated CoverageEntry entries = 1;
+}
+
+message BarsRequest {
+  string instrument_id = 1;
+  string interval = 2;
+  string from = 3;
+  string to = 4;
+  // Default 1000, max 100000 (the most recent bars in range when truncated).
+  uint32 limit = 5;
+}
+
+message LakeBar {
+  int64 ts_event_ns = 1;
+  int64 open = 2;
+  int64 high = 3;
+  int64 low = 4;
+  int64 close = 5;
+  int64 volume = 6;
+}
+
+message BarsResponse {
+  repeated LakeBar bars = 1;
+  // Bars in range before truncation.
+  uint64 total = 2;
+}

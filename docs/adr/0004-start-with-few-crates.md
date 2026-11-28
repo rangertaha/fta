@@ -30,3 +30,6 @@ The internal **port traits** (`Clock`, `BlobStore`, `KvStore`, …) live in **`f
 - It sits in a new **`adapter`** layer (L3: I/O allowed). The layer order is `base < domain < interface < adapter < test < app`, enforced by `cargo xtask layers`.
 - `fta-proto` keeps only the protobuf **messages** (prost, no networking). `fta-rpc` generates the service stubs against them with `extern_path`, so there is one set of message types.
 - This is the split rule in action: a license boundary plus isolation of heavy dependencies.
+
+## Amendment (2026-11-28): `fta-data`
+A 12th library crate, **`fta-data`** (AGPL, adapter layer), holds the historical-data providers, the canonical `md.bars` schema, the local Delta lake and backfill. It is split out because it brings the heavy DataFusion and delta-rs stack, which the CLI and the agent SDK must never compile. Only `fta-server` depends on it.

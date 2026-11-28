@@ -96,6 +96,35 @@ provider plugin ─► 1. fetch (raw, rate-limited, checkpointed)
 - `fta data compact`.
 
 
+### 4.1.1 Built so far: the Massive provider (M3a)
+- **Crate `fta-data`** (adapter layer): `massive` (flat-files source and parser), `bars` (the `md.bars` schema), `lake` (Delta + DataFusion) and `sync` (resumable backfill).
+- **Source**: Massive flat files, `https://files.massive.com`, bucket `flatfiles`, keys `<prefix>/YYYY/MM/YYYY-MM-DD.csv.gz`.
+  - Credentials are in the vault: `providers/massive/s3-access-key` and `providers/massive/s3-secret-key`.
+  - `FTA_MASSIVE_ENDPOINT=file:///dir` reads a local mirror instead (offline work and tests).
+- **Datasets**:
+  - `stocks-day` and `stocks-minute` → `*.US`;
+  - `crypto-day` and `crypto-minute` → `*.CRYPTO`, e.g. `BTC-USD.CRYPTO`;
+  - `forex-day` and `forex-minute` → `*.FX`, e.g. `EUR-USD.FX`;
+  - `indices-day` and `indices-minute` → `*.INDEX`, e.g. `SPX.INDEX`.
+- **Table `md.bars`**:
+  - partitioned by `interval / venue / date`;
+  - columns: `instrument_id, ts_event, open, high, low, close, volume` (fixed-point int64), plus `trades, quality, source`.
+  - `quality` bit 1 (`VOLUME_SATURATED`) marks volumes beyond the fixed-point range, which happens on micro-priced crypto such as BONK; prices on those rows are still exact.
+- **Writes**:
+  - each commit replaces a set of days (`date IN (…)`), up to 64 days or about 2M rows, so a re-import never duplicates rows;
+  - a filtered sync (`--instruments`) replaces only those instruments' rows, so it never deletes other instruments.
+- **Checkpoints**: one per (dataset, date), recording the file's ETag and the instruments covered.
+  - A re-run skips covered days.
+  - A republished file (new ETag) is re-imported.
+  - Jobs are persisted, so a job interrupted by a server stop resumes on the next start.
+- **Commands**:
+  - `fta data providers | sync | jobs | cancel | coverage | bars`;
+  - MCP `data_sync` and `data_read`;
+  - ops `data.sync` (developer or operator) and `data.read`.
+- **Backtests on lake data**: `fta test <agent> --dataset lake:AAPL.US:1d:2024-01-01..2024-12-31`; deployments accept the same dataset form.
+- **Verified against the real bucket** (2025-11-03 files): stocks, crypto (day and minute), forex and indices parse with 0 rejected rows; 200 days are imported in 0.6 s in a debug build.
+- **Not yet**: trades and quotes tables, other providers, pinned datasets (§4.2), compaction, and remote reads (§4.3).
+
 ### 4.2 Data for training and testing (developer experience)
 **The canonical data exists to train and test agents.** Humans (CLI, Python) and AI developers (MCP) get it the same way: discover it, pin it, split it, build features and labels, then use it locally or on servers.
 
