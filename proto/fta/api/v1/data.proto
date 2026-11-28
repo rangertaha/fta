@@ -25,6 +25,9 @@ message ProviderInfo {
   // Whether credentials are present in the vault (or not needed for this endpoint).
   bool configured = 3;
   string endpoint = 4;
+  string description = 5;
+  // Vault secrets it reads from providers/<name>/<secret>.
+  repeated string credentials = 6;
 }
 
 message DatasetInfo {
@@ -33,6 +36,8 @@ message DatasetInfo {
   // Venue code of its instruments, e.g. "US" for AAPL.US.
   string venue = 3;
   string source = 4;
+  // Requests must name instruments (REST APIs).
+  bool needs_instruments = 5;
 }
 
 message ProvidersResponse {
@@ -91,6 +96,7 @@ message CoverageEntry {
   int64 days = 5;
   int64 instruments = 6;
   int64 bars = 7;
+  string source = 8;
 }
 
 message CoverageResponse {
@@ -104,6 +110,8 @@ message BarsRequest {
   string to = 4;
   // Default 1000, max 100000 (the most recent bars in range when truncated).
   uint32 limit = 5;
+  // A specific source; default: the venue's preferred one.
+  string source = 6;
 }
 
 message LakeBar {
@@ -119,4 +127,6 @@ message BarsResponse {
   repeated LakeBar bars = 1;
   // Bars in range before truncation.
   uint64 total = 2;
+  // The source they came from.
+  string source = 3;
 }

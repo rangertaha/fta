@@ -66,6 +66,9 @@ pub enum DataCmd {
         /// The most recent N bars in range.
         #[arg(long, short = 'n', default_value_t = 20)]
         limit: u32,
+        /// A specific source (provider); default: the venue's preferred one.
+        #[arg(long)]
+        source: Option<String>,
     },
 }
 
@@ -85,7 +88,7 @@ pub fn job_json(j: &pb::SyncJob) -> Value {
 /// Coverage as JSON.
 pub fn coverage_json(c: &[pb::CoverageEntry]) -> Value {
     json!({ "coverage": c.iter().map(|e| json!({
-        "interval": e.interval, "venue": e.venue, "first": e.first, "last": e.last,
+        "interval": e.interval, "venue": e.venue, "source": e.source, "first": e.first, "last": e.last,
         "days": e.days, "instruments": e.instruments, "bars": e.bars,
     })).collect::<Vec<_>>() })
 }
@@ -94,7 +97,7 @@ pub fn coverage_json(c: &[pb::CoverageEntry]) -> Value {
 pub fn bars_json(instrument: &str, interval: &str, r: &pb::BarsResponse) -> Value {
     let d = |v: i64| fta_core::Price::from_raw(v).to_string();
     json!({
-        "instrument_id": instrument, "interval": interval, "total": r.total,
+        "instrument_id": instrument, "interval": interval, "source": r.source, "total": r.total,
         "bars": r.bars.iter().map(|b| json!({
             "ts_event_ns": b.ts_event_ns, "open": d(b.open), "high": d(b.high), "low": d(b.low),
             "close": d(b.close), "volume": fta_core::Qty::from_raw(b.volume).to_string(),
@@ -193,27 +196,34 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
                 );
             } else {
                 for p in &ps {
-                    println!(
-                        "{}  ({}, credentials {})",
-                        p.name,
-                        p.endpoint,
-                        if p.configured {
-                            "configured"
-                        } else {
-                            "MISSING"
-                        }
-                    );
+                    let creds = if p.credentials.is_empty() {
+                        "no credentials needed"
+                    } else if p.configured {
+                        "credentials configured"
+                    } else {
+                        "credentials MISSING"
+                    };
+                    println!("{}: {} ({}, {creds})", p.name, p.description, p.endpoint);
                     for d in &p.datasets {
                         println!(
-                            "  {:<16} {:<3} *.{:<7} {}",
-                            d.name, d.interval, d.venue, d.source
+                            "  {:<16} {:<3} *.{:<9}{}",
+                            d.name,
+                            d.interval,
+                            d.venue,
+                            if d.needs_instruments {
+                                "needs --instruments"
+                            } else {
+                                ""
+                            }
                         );
                     }
-                    if !p.configured {
-                        println!("\n  store the Flat Files keys (human owner):");
-                        println!("    fta secret put providers/massive/s3-access-key --stdin");
-                        println!("    fta secret put providers/massive/s3-secret-key --stdin");
+                    if !p.configured && !p.credentials.is_empty() {
+                        println!("  store the credentials (human owner, vault unsealed):");
+                        for c in &p.credentials {
+                            println!("    fta secret put {c} --stdin");
+                        }
                     }
+                    println!();
                 }
             }
         }
@@ -321,13 +331,20 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
                 println!("the lake is empty (fta data sync …)");
             } else {
                 println!(
-                    "{:<4} {:<8} {:<10} {:<10} {:>6} {:>11} {:>12}",
-                    "INT", "VENUE", "FIRST", "LAST", "DAYS", "INSTRUMENTS", "BARS"
+                    "{:<4} {:<8} {:<10} {:<10} {:<10} {:>6} {:>11} {:>12}",
+                    "INT", "VENUE", "SOURCE", "FIRST", "LAST", "DAYS", "INSTRUMENTS", "BARS"
                 );
                 for x in &e {
                     println!(
-                        "{:<4} {:<8} {:<10} {:<10} {:>6} {:>11} {:>12}",
-                        x.interval, x.venue, x.first, x.last, x.days, x.instruments, x.bars
+                        "{:<4} {:<8} {:<10} {:<10} {:<10} {:>6} {:>11} {:>12}",
+                        x.interval,
+                        x.venue,
+                        x.source,
+                        x.first,
+                        x.last,
+                        x.days,
+                        x.instruments,
+                        x.bars
                     );
                 }
             }
@@ -338,6 +355,7 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
             from,
             to,
             limit,
+            source,
         } => {
             let r = c
                 .bars(pb::BarsRequest {
@@ -346,6 +364,7 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
                     from: from.unwrap_or_default(),
                     to: to.unwrap_or_default(),
                     limit,
+                    source: source.unwrap_or_default(),
                 })
                 .await
                 .map_err(status_err)?
@@ -355,7 +374,8 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
             } else {
                 let d = |v: i64| fta_core::Price::from_raw(v).to_string();
                 println!(
-                    "{instrument} {interval}: {} bars in range, showing {}",
+                    "{instrument} {interval} from {}: {} bars in range, showing {}",
+                    r.source,
                     r.total,
                     r.bars.len()
                 );

@@ -96,6 +96,32 @@ provider plugin ─► 1. fetch (raw, rate-limited, checkpointed)
 - `fta data compact`.
 
 
+### 4.1.0 Provider plug-ins (M3b)
+- **The interface** (`fta-data::provider::HistoricalProvider`), which every provider implements:
+  - `info()`: name, credentials, endpoint, concurrency and datasets;
+  - `plan(request)`: the units of work, i.e. day files, or (instrument, time range) chunks of a REST API;
+  - `fetch(unit)`: the raw payloads;
+  - `normalize(unit, raw)`: canonical rows per partition date. It is **pure**, so it can be tested offline.
+- **The shared engine** (`fta-data::sync`) owns everything else, so every provider stores data identically:
+  - checkpoints per (provider, dataset, unit), with the version and the instruments covered;
+  - incomplete units (today's candles) are never checkpointed;
+  - batched commits;
+  - scope-limited replaces, by unit instruments or the request filter;
+  - progress, cancellation and resume.
+- **The registry** (`fta-data::providers`): `catalog()` and `build(name, config)`.
+  - Secrets come from the vault at `providers/<name>/<secret>`.
+  - `FTA_<NAME>_ENDPOINT` and `FTA_<NAME>_<OPTION>` override the defaults.
+- **Partitions are `interval / venue / source / date`**, so two providers covering the same instrument (Massive and Alpaca `AAPL.US`) never overwrite each other.
+  - Reads use one source: `@source` in a `lake:` dataset, `--source`, or the venue's preferred source (`lake::preferred_sources`; `US`: massive > alpaca > databento).
+- **The conformance kit** (`fta-data::conformance::check`), run in every provider's tests, checks:
+  - the venue matches the dataset;
+  - rows fall inside the unit's dates;
+  - OHLC is consistent and prices are non-negative;
+  - open times are aligned and unique per instrument;
+  - volumes are non-negative, or flagged as saturated;
+  - the batch builds with the canonical schema.
+- Providers are in-process modules for now. The same contract becomes `fta.ext.provider.v1` for out-of-process plug-ins.
+
 ### 4.1.1 Built so far: the Massive provider (M3a)
 - **Crate `fta-data`** (adapter layer): `massive` (flat-files source and parser), `bars` (the `md.bars` schema), `lake` (Delta + DataFusion) and `sync` (resumable backfill).
 - **Source**: Massive flat files, `https://files.massive.com`, bucket `flatfiles`, keys `<prefix>/YYYY/MM/YYYY-MM-DD.csv.gz`.
