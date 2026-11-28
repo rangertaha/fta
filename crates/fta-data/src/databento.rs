@@ -338,6 +338,7 @@ mod tests {
             version: String::new(),
             complete: true,
             locator: id.symbol().to_string(),
+            span: None,
             instruments: Some(BTreeSet::from([id])),
         }
     }

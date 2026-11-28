@@ -104,6 +104,7 @@ pub(crate) fn plan_chunked(
                 complete: true,
                 instruments: Some(BTreeSet::from([id.clone()])),
                 locator: locator(id),
+                span: None,
             };
             let (_, end) = unit_range_ns(&u)?;
             u.complete = end <= req.now_ns;
@@ -242,6 +243,7 @@ mod tests {
             complete: true,
             instruments: Some(BTreeSet::from(["BTC-USD.COINBASE".parse().unwrap()])),
             locator: "BTC-USD".into(),
+            span: None,
         }
     }
 
