@@ -925,3 +925,76 @@ fn agents_run_without_network() {
     }
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+#[test]
+fn agent_new_then_dev_once() {
+    let Some(ftad) = ftad_path() else {
+        skip("ftad");
+        return;
+    };
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+
+    let project = tmp.path().join("my-bot");
+    let new = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "agent",
+            "new",
+            "my-bot",
+            "--dir",
+            project.to_str().unwrap(),
+            "--sdk-path",
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        new.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new.stderr)
+    );
+    // Same dependency versions as the workspace, and a cached build directory of its own (the
+    // outer `cargo test` holds the workspace target's lock).
+    std::fs::copy(repo.join("Cargo.lock"), project.join("Cargo.lock")).unwrap();
+    let target = repo.join("target/e2e-agent");
+    let dev = fta_env(
+        tmp.path(),
+        &ftad,
+        "",
+        &[("CARGO_TARGET_DIR", target.to_str().unwrap())],
+        &[
+            "--json",
+            "agent",
+            "dev",
+            project.to_str().unwrap(),
+            "--once",
+            "--dataset",
+            "synthetic:bars=800",
+        ],
+    );
+    assert!(
+        dev.status.success(),
+        "{}\n{}",
+        stdout(&dev),
+        String::from_utf8_lossy(&dev.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(stdout(&dev).lines().last().unwrap()).unwrap();
+    assert_eq!(report["agent"], "my-bot");
+    assert_eq!(report["metrics"]["bars"], 800);
+    assert!(
+        report["metrics"]["fills"].as_u64().unwrap() > 0,
+        "the scaffolded strategy trades"
+    );
+
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}
