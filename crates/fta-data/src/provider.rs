@@ -26,6 +26,8 @@ pub struct ProviderInfo {
     pub description: &'static str,
     /// Vault secrets it needs, read from `providers/<name>/<secret>` (empty: none).
     pub credentials: &'static [&'static str],
+    /// The provider works without them for some datasets (e.g. Alpaca crypto).
+    pub optional_credentials: bool,
     /// The production endpoint (override with `FTA_<NAME>_ENDPOINT`).
     pub default_endpoint: &'static str,
     /// Concurrent fetches the provider tolerates.
@@ -223,6 +225,42 @@ pub fn unit_range_ns(unit: &Unit) -> Result<(i64, i64)> {
     ))
 }
 
+/// Parses an RFC 3339 UTC-or-offset timestamp (`2025-01-02T05:00:00Z`,
+/// `2025-01-02T00:00:00.123456789-05:00`) to UTC ns.
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 20
+        || s.as_bytes()
+            .get(10)
+            .is_none_or(|b| *b != b'T' && *b != b' ')
+    {
+        return None;
+    }
+    let day = days_from_civil(&s[..10]).ok()?;
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (h, m, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let mut rest = &s[19..];
+    let mut frac_ns = 0i64;
+    if let Some(f) = rest.strip_prefix('.') {
+        let digits = f.bytes().take_while(u8::is_ascii_digit).count();
+        let mut v: i64 = f[..digits.min(9)].parse().ok()?;
+        for _ in digits.min(9)..9 {
+            v *= 10;
+        }
+        frac_ns = v;
+        rest = &f[digits..];
+    }
+    let offset_s = match rest {
+        "Z" | "z" => 0,
+        o if o.len() == 6 && (o.starts_with('+') || o.starts_with('-')) => {
+            let sign = if o.starts_with('-') { -1 } else { 1 };
+            sign * (o[1..3].parse::<i64>().ok()? * 3_600 + o[4..6].parse::<i64>().ok()? * 60)
+        }
+        _ => return None,
+    };
+    Some(((day * 86_400 + h * 3_600 + m * 60 + sec - offset_s) * 1_000_000_000) + frac_ns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +280,19 @@ mod tests {
         let c = chunk_dates("2025-01-01", "2025-01-05", 2).unwrap();
         assert_eq!(c.len(), 3);
         assert_eq!(c[2], ["2025-01-05"]);
+        assert_eq!(
+            parse_rfc3339("2025-01-02T00:00:00Z"),
+            Some(1_735_776_000_000_000_000)
+        );
+        assert_eq!(
+            parse_rfc3339("2025-01-02T05:00:00Z"),
+            parse_rfc3339("2025-01-02T00:00:00-05:00")
+        );
+        assert_eq!(
+            parse_rfc3339("2025-01-02T00:00:00.5Z"),
+            Some(1_735_776_000_500_000_000)
+        );
+        assert_eq!(parse_rfc3339("2025-01-02"), None);
+        assert_eq!(parse_rfc3339("2025-01-02T00:00:00"), None);
     }
 }

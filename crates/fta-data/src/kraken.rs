@@ -44,6 +44,7 @@ pub fn info() -> ProviderInfo {
         name: PROVIDER,
         description: "Kraken spot: OHLC for recent bars, full history rebuilt from trades, or an OHLCVT archive (file://); no key",
         credentials: &[],
+        optional_credentials: false,
         default_endpoint: "https://api.kraken.com",
         concurrency: 1,
         datasets: vec![

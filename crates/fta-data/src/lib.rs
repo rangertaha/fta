@@ -10,10 +10,12 @@
 //! - [`providers`]: the registry (which providers exist, and building one from its config).
 //! - [`sync`]: the shared engine: resumable, idempotent backfill from any provider into the lake.
 
+pub mod alpaca;
 pub mod bars;
 pub mod binance;
 pub mod coinbase;
 pub mod conformance;
+pub mod databento;
 pub mod features;
 pub mod http;
 pub mod indicators_sql;

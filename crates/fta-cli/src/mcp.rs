@@ -138,7 +138,7 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "required": ["name", "command"], "additionalProperties": false }),
         ),
         Op::DataSync => (
-            "Backfill historical bars from a provider into this server's lake (developer or operator role). Runs in the background, resumable; re-runs skip covered days. Returns the job; poll data_read with jobs: true. Providers and datasets: data_read with providers: true (massive: stocks/crypto/forex/indices day+minute; coinbase, kraken, binance: spot-1m/1h/1d, which need instruments such as BTC-USD.COINBASE, BTC-USD.KRAKEN, BTC-USDT.BINANCE). Set cancel to a job id to cancel it instead.",
+            "Backfill historical bars from a provider into this server's lake (developer or operator role). Runs in the background, resumable; re-runs skip covered days. Returns the job; poll data_read with jobs: true. Providers and datasets: data_read with providers: true (massive: stocks/crypto/forex/indices day+minute; coinbase, kraken, binance: spot-1m/1h/1d with instruments such as BTC-USD.COINBASE, BTC-USD.KRAKEN, BTC-USDT.BINANCE; alpaca: stocks-1m/1h/1d (AAPL.US, needs a key) and crypto-1m/1h/1d (BTC-USD.ALPACA); databento: glbx/xnas/xnys/dbeq-1m/1h/1d such as ES.c.0.GLBX, cost-guarded by FTA_DATABENTO_MAX_COST). Set cancel to a job id to cancel it instead.",
             json!({ "type": "object", "properties": {
                 "provider": { "type": "string", "default": "massive" },
                 "dataset": { "type": "string" },

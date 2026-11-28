@@ -388,6 +388,7 @@ pub fn info() -> ProviderInfo {
         name: PROVIDER,
         description: "Massive (formerly Polygon.io) flat files: US stocks (SIP), global crypto, forex and US indices; daily and minute bars",
         credentials: &[ACCESS_KEY, SECRET_KEY],
+        optional_credentials: false,
         default_endpoint: DEFAULT_ENDPOINT,
         concurrency: 4,
         datasets: DATASETS
