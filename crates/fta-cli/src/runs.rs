@@ -52,7 +52,8 @@ pub enum RunsCmd {
     },
 }
 
-fn parse_params(params: &[String]) -> Result<Value> {
+/// Parses repeated `name=value` parameters into a JSON object (numbers and booleans typed).
+pub fn parse_params(params: &[String]) -> Result<Value> {
     let mut obj = serde_json::Map::new();
     for p in params {
         let (k, v) = p

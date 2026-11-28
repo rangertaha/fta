@@ -23,7 +23,11 @@ pub struct DataDirLock {
 }
 
 impl DataDirLock {
-    /// Acquires the lock without blocking, and records the process id in the lock file.
+    /// Acquires the lock, and records the process id in the lock file.
+    ///
+    /// A just-released lock can look held for a moment: a process forked elsewhere in this server
+    /// (e.g. while starting an agent) briefly shares every open descriptor until it `exec`s. So a
+    /// held lock is retried for up to 500 ms before concluding another server owns the directory.
     pub fn acquire(data_dir: &Path) -> Result<Self, LockError> {
         let path = data_dir.join("ftad.lock");
         let mut file = OpenOptions::new()
@@ -32,12 +36,19 @@ impl DataDirLock {
             .write(true)
             .open(&path)
             .map_err(|e| LockError::Io(path.clone(), e))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(LockError::Held(data_dir.to_path_buf(), path));
+        let mut attempt = 0;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if attempt < 20 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(LockError::Held(data_dir.to_path_buf(), path));
+                }
+                Err(TryLockError::Error(e)) => return Err(LockError::Io(path, e)),
             }
-            Err(TryLockError::Error(e)) => return Err(LockError::Io(path, e)),
         }
         file.set_len(0)
             .map_err(|e| LockError::Io(path.clone(), e))?;

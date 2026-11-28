@@ -68,6 +68,7 @@ That separation is what makes it safe to give an AI broad autonomy (§14.1).
 | Avoid look-ahead bugs | Fills at the next bar's open; data access bounded by the simulated clock; labels only in training mode | ✅ fills (M2a); clock-bounded data in M3 |
 | Stay within its context window | Bounded, structured results (`structuredContent`), summaries first, pagination cursors | ✅ built; explain tools in M4 |
 | Iterate without rebuilding | Typed, externalized parameters (`-p fast=10`); no-compile DAG strategies | ✅ params; DAG runner in M4 |
+| Start a new agent and iterate | `fta agent new` scaffolds a runnable agent; `fta agent dev` rebuilds and backtests on every save and shows the delta (`--once` for scripts and AIs). Measured: first backtest **45 s** from scratch; edit → result **8 s** | ✅ built (M2c) |
 | Ask *any* analytical question | One SQL catalog over market data, runs, trades, decisions and ledgers, with cost estimates before running (§14.3) | M2–M3 |
 | Screen ideas in seconds | Vectorized signal lab (IC, quantile returns); **every evaluation counts as a trial** (§14.5) | M3 |
 | Run many variants without micromanaging | **Experiments as code**: hypothesis, parameter space, tests and success criteria in one file; the result is a verdict (§14.4) | M4 |
@@ -110,6 +111,9 @@ These are the invariants of §0.6, enforced by the system and covered by tests:
 ## 7. Connecting an AI agent today
 
 ```bash
+# Create and iterate on an agent:
+fta agent new my-bot && cd my-bot && fta agent dev --once
+
 # Once, as the human owner:
 fta server start
 fta vault init                     # store the unseal shares safely
