@@ -16,6 +16,8 @@ pub enum Layer {
     Interface,
     /// L3 adapters: I/O implementations (RPC, storage, network). May use runtimes.
     Adapter,
+    /// SDKs that user code links (the agent SDK). May be depended on, unlike apps.
+    Sdk,
     /// Test kit (dev-dependency only).
     Test,
     /// Applications: servers, CLIs, SDKs that users link.
@@ -31,6 +33,7 @@ impl Layer {
             "domain" => Self::Domain,
             "interface" => Self::Interface,
             "adapter" => Self::Adapter,
+            "sdk" => Self::Sdk,
             "test" => Self::Test,
             "app" => Self::App,
             "tool" => Self::Tool,
@@ -44,6 +47,7 @@ impl Layer {
             Self::Domain => "domain",
             Self::Interface => "interface",
             Self::Adapter => "adapter",
+            Self::Sdk => "sdk",
             Self::Test => "test",
             Self::App => "app",
             Self::Tool => "tool",

@@ -7,6 +7,8 @@ const PROTOS: &[&str] = &[
     "fta/api/v1/identity.proto",
     "fta/api/v1/vault.proto",
     "fta/api/v1/remote.proto",
+    "fta/api/v1/run.proto",
+    "fta/host/v1/host.proto",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

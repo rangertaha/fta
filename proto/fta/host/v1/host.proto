@@ -1,0 +1,104 @@
+// fta host protocol (fta.host.v1): an agent process <-> its local ftad.
+// See docs/design/02-agents.md §3.3. The agent connects to the socket in FTA_HOST_SOCKET and
+// opens one Session stream. The host drives time: it sends events, then a Barrier; the agent
+// answers every Barrier with a BarrierAck carrying its intents. Runs are therefore deterministic.
+syntax = "proto3";
+
+package fta.host.v1;
+
+service HostService {
+  rpc Session(stream AgentMessage) returns (stream HostMessage);
+}
+
+message AgentMessage {
+  oneof msg {
+    Hello hello = 1;
+    BarrierAck ack = 2;
+    Log log = 3;
+  }
+}
+
+message HostMessage {
+  oneof msg {
+    Welcome welcome = 1;
+    Bar bar = 2;
+    Fill fill = 3;
+    Barrier barrier = 4;
+    Stop stop = 5;
+  }
+}
+
+message Hello {
+  // Agent name and SDK version.
+  string agent = 1;
+  string sdk_version = 2;
+  // Per-instance token from FTA_HOST_TOKEN.
+  string token = 3;
+}
+
+message Welcome {
+  string instance_id = 1;
+  // train | backtest | shadow | paper | live
+  string mode = 2;
+  // Typed parameters as JSON (agent.toml [params], overridden per run).
+  string params_json = 3;
+  // Instruments the agent receives, as SYMBOL.VENUE.
+  repeated string instruments = 4;
+}
+
+// A finished bar. Prices and volume are fixed-point int64 with scale 1e-9.
+message Bar {
+  string instrument_id = 1;
+  int64 ts_event_ns = 2;
+  int64 interval_ns = 3;
+  int64 open = 4;
+  int64 high = 5;
+  int64 low = 6;
+  int64 close = 7;
+  int64 volume = 8;
+}
+
+message Fill {
+  string instrument_id = 1;
+  uint64 intent_seq = 2;
+  // +1 buy, -1 sell.
+  int32 side = 3;
+  int64 qty = 4;
+  int64 price = 5;
+  int64 fee = 6;
+  int64 ts_event_ns = 7;
+}
+
+// The host waits for a BarrierAck with the same seq before advancing time.
+message Barrier {
+  uint64 seq = 1;
+  int64 ts_ns = 2;
+}
+
+message BarrierAck {
+  uint64 seq = 1;
+  repeated Intent intents = 2;
+}
+
+// A request to trade. The host's order manager and risk kernel decide what happens.
+message Intent {
+  // Strictly increasing per agent instance.
+  uint64 seq = 1;
+  string instrument_id = 2;
+  oneof kind {
+    // Move the position to this signed quantity (scale 1e-9): + long, - short, 0 flat.
+    int64 target_position = 3;
+  }
+  // Free text for the decision log ("ema cross up").
+  string reason = 4;
+}
+
+message Log {
+  // trace | debug | info | warn | error
+  string level = 1;
+  string message = 2;
+}
+
+message Stop {
+  string reason = 1;
+}

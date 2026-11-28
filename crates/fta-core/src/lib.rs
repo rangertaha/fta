@@ -1,5 +1,6 @@
 //! Core types shared by every fta crate (layer L0, MIT).
 //!
+//! - [`bar`]: OHLCV [`Bar`]s.
 //! - [`fixed`]: fixed-point [`Price`], [`Qty`] and [`Notional`] (int64, scale 1e-9). No floats.
 //! - [`time`]: [`Nanos`] (UTC nanoseconds since the Unix epoch) and [`DurationNs`].
 //! - [`id`]: [`InstrumentId`] (`SYMBOL.VENUE`).
@@ -9,6 +10,7 @@
 //!
 //! See `docs/design/README.md` §0 and `docs/design/03-data.md` §4.1 for the rules these types encode.
 
+pub mod bar;
 pub mod error;
 pub mod fixed;
 pub mod hash;
@@ -18,6 +20,7 @@ pub mod side;
 pub mod sm;
 pub mod time;
 
+pub use bar::Bar;
 pub use error::CoreError;
 pub use fixed::{Notional, Price, Qty, SCALE};
 pub use hash::ContentHash;

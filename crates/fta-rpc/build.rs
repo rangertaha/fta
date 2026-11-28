@@ -8,6 +8,8 @@ const PROTOS: &[&str] = &[
     "fta/api/v1/identity.proto",
     "fta/api/v1/vault.proto",
     "fta/api/v1/remote.proto",
+    "fta/api/v1/run.proto",
+    "fta/host/v1/host.proto",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_client(true)
         .build_server(true)
         .extern_path(".fta.api.v1", "::fta_proto::api::v1")
+        .extern_path(".fta.host.v1", "::fta_proto::host::v1")
         .compile_fds(fds)?;
     Ok(())
 }

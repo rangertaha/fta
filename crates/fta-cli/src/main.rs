@@ -12,6 +12,7 @@ mod identity;
 mod mcp;
 mod remote;
 mod rpc;
+mod runs;
 mod server;
 mod vault;
 
@@ -68,6 +69,11 @@ enum Command {
     /// Remote access over mTLS: set up, issue client certificates, manage profiles.
     #[command(subcommand)]
     Remote(remote::RemoteCmd),
+    /// Backtest an agent binary (the inner loop): `fta test target/debug/ref-trend -p fast=10`.
+    Test(runs::TestArgs),
+    /// Run records: list, show, compare.
+    #[command(subcommand)]
+    Runs(runs::RunsCmd),
     /// Serve the Model Context Protocol on stdio, for AI agents (needs FTA_TOKEN or --remote).
     Mcp {
         /// Serve as the local owner (normally refused: give the agent its own AI principal).
@@ -141,6 +147,8 @@ async fn main() -> ExitCode {
             Command::Auth(cmd) => auth::run(cmd, &target).await,
             Command::Remote(cmd) => remote::run(cmd, &target).await,
             Command::Mcp { as_owner } => mcp::run(&target, as_owner).await,
+            Command::Test(a) => runs::test(a, &target).await,
+            Command::Runs(cmd) => runs::runs(cmd, &target).await,
         }
     }
     .await;

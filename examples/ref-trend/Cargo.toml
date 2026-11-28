@@ -1,0 +1,19 @@
+[package]
+name = "ref-trend"
+description = "Reference strategy: EMA crossover with an ATR stop. Advances through every milestone."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+publish = false
+
+[package.metadata.fta]
+layer = "app"
+
+[dependencies]
+anyhow.workspace = true
+fta-agent.workspace = true
+
+[lints]
+workspace = true

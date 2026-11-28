@@ -8,12 +8,17 @@ license = "MIT"
 repository.workspace = true
 
 [package.metadata.fta]
-layer = "app"
+layer = "sdk"
 
 [dependencies]
+anyhow.workspace = true
 fta-core.workspace = true
 fta-proto.workspace = true
+fta-rpc.workspace = true
 fta-ta.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "sync"] }
+tokio-stream.workspace = true
 
 [lints]
 workspace = true
