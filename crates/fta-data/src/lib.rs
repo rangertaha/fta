@@ -4,9 +4,14 @@
 //! - [`massive`]: Massive (formerly Polygon.io) flat files, the first historical provider.
 //! - [`bars`]: the canonical `md.bars` schema (fixed-point, UTC ns, open-time labels).
 //! - [`lake`]: Delta tables under the server's data directory, queried with DataFusion.
-//! - [`sync`]: resumable, idempotent backfill from a provider into the lake.
+//! - [`provider`]: the plug-in interface every provider implements.
+//! - [`providers`]: the registry (which providers exist, and building one from its config).
+//! - [`sync`]: the shared engine: resumable, idempotent backfill from any provider into the lake.
 
 pub mod bars;
+pub mod conformance;
 pub mod lake;
 pub mod massive;
+pub mod provider;
+pub mod providers;
 pub mod sync;

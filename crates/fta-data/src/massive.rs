@@ -17,9 +17,14 @@
 //! | `I:SPX` | `SPX.INDEX` | index values |
 
 use crate::bars::{Interval, Row, fixed, fixed_saturating, quality};
+use crate::provider::{
+    Config, DatasetInfo, HistoricalProvider, Normalized, PlanRequest, ProviderInfo, Unit,
+};
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use fta_core::InstrumentId;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::HashSet;
@@ -372,6 +377,129 @@ impl FlatFiles {
     }
 }
 
+/// Vault secret names (under `providers/massive/`).
+pub const ACCESS_KEY: &str = "s3-access-key";
+/// See [`ACCESS_KEY`].
+pub const SECRET_KEY: &str = "s3-secret-key";
+
+/// The provider's description.
+pub fn info() -> ProviderInfo {
+    ProviderInfo {
+        name: PROVIDER,
+        description: "Massive (formerly Polygon.io) flat files: US stocks (SIP), global crypto, forex and US indices; daily and minute bars",
+        credentials: &[ACCESS_KEY, SECRET_KEY],
+        default_endpoint: DEFAULT_ENDPOINT,
+        concurrency: 4,
+        datasets: DATASETS
+            .iter()
+            .map(|d| DatasetInfo {
+                name: d.name,
+                interval: d.interval,
+                venue: d.asset.venue(),
+                needs_instruments: false,
+                description: d.prefix,
+            })
+            .collect(),
+    }
+}
+
+/// The Massive provider.
+pub struct Massive {
+    files: FlatFiles,
+    info: ProviderInfo,
+}
+
+impl Massive {
+    /// Connects with `cfg` (endpoint, `bucket` option, and the two secrets unless `file://`).
+    pub fn new(cfg: &Config) -> Result<Self> {
+        let endpoint = if cfg.endpoint.is_empty() {
+            DEFAULT_ENDPOINT
+        } else {
+            cfg.endpoint.as_str()
+        };
+        let bucket = cfg
+            .options
+            .get("bucket")
+            .map_or(DEFAULT_BUCKET, String::as_str);
+        let creds = match (cfg.secrets.get(ACCESS_KEY), cfg.secrets.get(SECRET_KEY)) {
+            (Some(a), Some(s)) => Some(Credentials {
+                access_key: a.clone(),
+                secret_key: s.clone(),
+            }),
+            _ => None,
+        };
+        Ok(Self {
+            files: FlatFiles::connect(endpoint, bucket, creds)?,
+            info: info(),
+        })
+    }
+}
+
+impl HistoricalProvider for Massive {
+    fn info(&self) -> &ProviderInfo {
+        &self.info
+    }
+
+    fn plan<'a>(&'a self, req: &'a PlanRequest) -> BoxFuture<'a, Result<Vec<Unit>>> {
+        Box::pin(async move {
+            let ds = dataset(req.dataset.name)?;
+            Ok(self
+                .files
+                .list(&ds, &req.from, &req.to)
+                .await?
+                .into_iter()
+                .map(|f| Unit {
+                    id: f.date.clone(),
+                    dates: vec![f.date],
+                    version: f.etag,
+                    complete: true,
+                    instruments: None,
+                    locator: f.key,
+                })
+                .collect())
+        })
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        _dataset: &'a DatasetInfo,
+        unit: &'a Unit,
+    ) -> BoxFuture<'a, Result<Vec<Bytes>>> {
+        Box::pin(async move {
+            let file = DayFile {
+                key: unit.locator.clone(),
+                date: unit.id.clone(),
+                size: 0,
+                etag: unit.version.clone(),
+            };
+            Ok(vec![self.files.get(&file).await?])
+        })
+    }
+
+    fn normalize(
+        &self,
+        dataset: &DatasetInfo,
+        unit: &Unit,
+        raw: &[Bytes],
+        keep: Option<&HashSet<InstrumentId>>,
+    ) -> Result<Normalized> {
+        let ds = dataset_by_name(dataset.name)?;
+        let file = raw.first().context("no payload")?;
+        let parsed = parse_aggs(file, ds.asset, keep)?;
+        let mut out = Normalized {
+            rejected: parsed.rejected,
+            ..Normalized::default()
+        };
+        // A day file's rows belong to its trading date (US minute bars run past midnight UTC).
+        out.days.insert(unit.dates[0].clone(), parsed.rows);
+        Ok(out)
+    }
+}
+
+fn dataset_by_name(name: &str) -> Result<Dataset> {
+    dataset(name)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -440,6 +568,47 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!((idx.rows[0].volume, idx.rows[0].trades), (0, None));
         assert!(parse_aggs(&gz("a,b\n1,2\n"), Asset::Stocks, None).is_err());
+    }
+
+    #[test]
+    fn conforms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = Massive::new(&Config {
+            endpoint: format!("file://{}", tmp.path().display()),
+            ..Config::default()
+        })
+        .unwrap();
+        let ds = m.info().dataset("crypto-day").unwrap();
+        let unit = Unit {
+            id: "2025-11-03".into(),
+            dates: vec!["2025-11-03".into()],
+            version: String::new(),
+            complete: true,
+            instruments: None,
+            locator: String::new(),
+        };
+        // Format-faithful sample (real header and number formats, invented values).
+        let raw = Bytes::from(gz(
+            "ticker,volume,open,close,high,low,window_start,transactions\n\
+            X:1INCH-USD,1025547.1136564400,0.1720000000,0.1517000000,0.1724000000,0.1460000000,1762128000000000000,812\n\
+            X:BONK-USD,1379778483208.1827093800,0.0000143100,0.0000119400,0.0000143600,0.0000116900,1762128000000000000,45882\n\
+            X:BTC-USD,15000.5,107000.12,106500.5,108000,105000,1762128000000000000,99000\n",
+        ));
+        let out = m.normalize(&ds, &unit, &[raw], None).unwrap();
+        let r = crate::conformance::check(&ds, &unit, &out).unwrap();
+        assert_eq!(
+            r,
+            crate::conformance::Report {
+                rows: 3,
+                instruments: 3,
+                saturated: 1
+            }
+        );
+        // The kit catches a broken mapping: a row outside the unit's date.
+        let mut bad = out;
+        let rows = bad.days.remove("2025-11-03").unwrap();
+        bad.days.insert("2025-11-04".into(), rows);
+        assert!(crate::conformance::check(&ds, &unit, &bad).is_err());
     }
 
     #[tokio::test]

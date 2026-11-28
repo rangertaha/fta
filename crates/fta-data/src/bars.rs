@@ -13,7 +13,7 @@ use fta_core::{Bar, DurationNs, InstrumentId, Nanos, Price, Qty};
 use std::sync::{Arc, LazyLock};
 
 /// Partition columns, in order.
-pub const PARTITIONS: [&str; 3] = ["interval", "venue", "date"];
+pub const PARTITIONS: [&str; 4] = ["interval", "venue", "source", "date"];
 
 /// The Arrow schema of `md.bars` (partition columns last).
 pub fn schema() -> SchemaRef {

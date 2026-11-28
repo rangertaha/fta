@@ -158,7 +158,8 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "interval": { "type": "string", "enum": ["1m", "1h", "1d"], "default": "1d" },
                 "from": { "type": "string" },
                 "to": { "type": "string" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100 } },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100 },
+                "source": { "type": "string", "description": "A specific provider; default: the venue's preferred one." } },
                 "additionalProperties": false }),
         ),
         // Human-only operations have no tool (see `tool_name`).
@@ -541,6 +542,7 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                                 .and_then(Value::as_u64)
                                 .unwrap_or(100)
                                 .clamp(1, 5000) as u32,
+                            source: str_arg(args, "source").unwrap_or_default().to_owned(),
                         })
                         .await
                         .map_err(e)?

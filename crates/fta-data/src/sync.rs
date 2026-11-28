@@ -1,16 +1,20 @@
-//! Backfill: download a provider's day files, normalize, and write them to the lake, resumably.
+//! The backfill engine: runs any [`HistoricalProvider`] into the lake, resumably and idempotently.
 //!
-//! - Each day file becomes one idempotent lake write (a partition replace), so a crash or stop at
-//!   any point loses at most the day in progress, and re-running never duplicates rows.
-//! - A **checkpoint** per (provider, dataset, date) records the file's ETag and which instruments
-//!   were written (`all`, or a set). A day is skipped when the ETag is unchanged and the request is
-//!   covered; Massive republishing a corrected file (new ETag) re-imports it.
-//! - Downloads and parsing run `concurrency` at a time (sized to the provider's limits); lake
-//!   writes are sequential (one writer).
+//! - **Units**: the provider plans units (day files, or instrument/time chunks of a REST API);
+//!   each unit's dates are replaced as a whole, so re-running never duplicates rows.
+//! - **Checkpoints** per (provider, dataset, unit) record the unit's version (ETag) and which
+//!   instruments were written. A unit is skipped when the version is unchanged and the request is
+//!   covered; a republished file is re-imported. Incomplete units (e.g. today's candles) are never
+//!   checkpointed, so the next run fetches them again.
+//! - **Scope**: a unit limited to some instruments (REST), or a filtered request, replaces only
+//!   those instruments' rows, never anyone else's, and never another source's.
+//! - **Batching**: fetching and normalizing run `concurrency` at a time; up to [`FLUSH_UNITS`]
+//!   units (or [`FLUSH_ROWS`] rows) are committed together, because a Delta commit costs far more
+//!   than a small unit. Lake writes are sequential (one writer).
 
-use crate::bars::{self, Interval};
-use crate::lake::Lake;
-use crate::massive::{self, Dataset, DayFile, FlatFiles};
+use crate::bars;
+use crate::lake::{Lake, Replace};
+use crate::provider::{HistoricalProvider, PlanRequest, Unit};
 use anyhow::{Context, Result, bail};
 use arrow::array::RecordBatch;
 use fta_core::InstrumentId;
@@ -21,33 +25,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const CHECKPOINT: &str = "data/ckpt/";
-/// Commit after this many days, or rows, whichever comes first.
-const FLUSH_DAYS: usize = 64;
-const FLUSH_ROWS: u64 = 2_000_000;
+/// Commit after this many units, or rows, whichever comes first.
+pub const FLUSH_UNITS: usize = 64;
+/// See [`FLUSH_UNITS`].
+pub const FLUSH_ROWS: u64 = 2_000_000;
 
 /// What to backfill.
 #[derive(Clone, Debug)]
 pub struct Request {
-    /// The dataset.
-    pub dataset: Dataset,
-    /// First date, `YYYY-MM-DD`.
-    pub from: String,
-    /// Last date, `YYYY-MM-DD`.
-    pub to: String,
-    /// Only these instruments (`None`: everything in the files).
-    pub instruments: Option<BTreeSet<InstrumentId>>,
-    /// Ignore checkpoints and re-import every day.
+    /// What to plan (dataset, dates, instruments).
+    pub plan: PlanRequest,
+    /// Ignore checkpoints and re-import every unit.
     pub force: bool,
 }
 
 /// Live progress of a backfill.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Progress {
-    /// Day files in range.
+    /// Units in range (`files_total` for compatibility with day-file providers).
     pub files_total: u64,
-    /// Files imported in this run.
+    /// Units imported in this run.
     pub files_done: u64,
-    /// Files skipped (already imported).
+    /// Units skipped (already imported).
     pub files_skipped: u64,
     /// Bars written.
     pub bars: u64,
@@ -55,59 +54,63 @@ pub struct Progress {
     pub rejected: u64,
     /// Bytes downloaded.
     pub bytes: u64,
-    /// The day being processed.
+    /// The unit being processed.
     pub current: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Checkpoint {
     etag: String,
-    /// `None`: every instrument in the file.
+    /// `None`: everything the unit can hold.
     instruments: Option<BTreeSet<String>>,
 }
 
 fn validate_date(d: &str) -> Result<()> {
-    let b = d.as_bytes();
-    let ok = b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
-    if !ok {
-        bail!("dates are YYYY-MM-DD (got {d:?})");
-    }
-    Ok(())
+    crate::provider::days_from_civil(d).map(|_| ())
 }
 
 impl Request {
-    /// Checks dates and the instruments' venue against the dataset.
+    /// Checks dates, and the instruments against the dataset's venue and needs.
     pub fn validate(&self) -> Result<()> {
-        validate_date(&self.from)?;
-        validate_date(&self.to)?;
-        if self.from > self.to {
-            bail!("--from {} is after --to {}", self.from, self.to);
+        let p = &self.plan;
+        validate_date(&p.from)?;
+        validate_date(&p.to)?;
+        if p.from > p.to {
+            bail!("--from {} is after --to {}", p.from, p.to);
         }
-        if let Some(ids) = &self.instruments {
-            let venue = self.dataset.asset.venue();
-            if let Some(bad) = ids.iter().find(|i| i.venue().to_string() != venue) {
-                bail!(
-                    "{bad} is not in dataset {} (its instruments end in .{venue})",
-                    self.dataset.name
-                );
+        match &p.instruments {
+            Some(ids) => {
+                if let Some(bad) = ids
+                    .iter()
+                    .find(|i| i.venue().to_string() != p.dataset.venue)
+                {
+                    bail!(
+                        "{bad} is not in dataset {} (its instruments end in .{})",
+                        p.dataset.name,
+                        p.dataset.venue
+                    );
+                }
             }
+            None if p.dataset.needs_instruments => {
+                bail!(
+                    "dataset {} needs --instruments (e.g. X.{})",
+                    p.dataset.name,
+                    p.dataset.venue
+                )
+            }
+            None => {}
         }
         Ok(())
     }
 }
 
-fn key(dataset: &Dataset, date: &str) -> Vec<u8> {
-    format!("{CHECKPOINT}{}/{}/{date}", massive::PROVIDER, dataset.name).into_bytes()
+fn key(provider: &str, dataset: &str, unit: &str) -> Vec<u8> {
+    format!("{CHECKPOINT}{provider}/{dataset}/{unit}").into_bytes()
 }
 
-/// Whether a stored checkpoint already covers this request for this file.
-fn covered(ck: &Checkpoint, file: &DayFile, want: Option<&BTreeSet<String>>) -> bool {
-    ck.etag == file.etag
+/// Whether a stored checkpoint already covers this unit for this request.
+fn covered(ck: &Checkpoint, unit: &Unit, want: Option<&BTreeSet<String>>) -> bool {
+    ck.etag == unit.version
         && match (&ck.instruments, want) {
             (None, _) => true,
             (Some(_), None) => false,
@@ -115,134 +118,208 @@ fn covered(ck: &Checkpoint, file: &DayFile, want: Option<&BTreeSet<String>>) -> 
         }
 }
 
+/// One normalized unit waiting to be committed.
+struct Pending {
+    unit: Unit,
+    ck: Option<Checkpoint>,
+    batches: Vec<RecordBatch>,
+    rows: u64,
+    rejected: u64,
+    bytes: u64,
+}
+
 /// Runs a backfill to completion (or until `cancel` is set). `progress` is updated as it goes.
 pub async fn run<K: KvStore>(
-    source: &FlatFiles,
+    provider: &dyn HistoricalProvider,
     lake: &Lake,
     kv: &K,
     req: &Request,
-    concurrency: usize,
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
 ) -> Result<()> {
     req.validate()?;
+    let info = provider.info();
+    let ds = &req.plan.dataset;
     let update = |f: &dyn Fn(&mut Progress)| {
         if let Ok(mut p) = progress.lock() {
             f(&mut p);
         }
     };
-    let files = source.list(&req.dataset, &req.from, &req.to).await?;
-    let n = files.len() as u64;
+    let units = provider.plan(&req.plan).await?;
+    let n = units.len() as u64;
     update(&|p| p.files_total = n);
     let want: Option<BTreeSet<String>> = req
+        .plan
         .instruments
         .as_ref()
         .map(|s| s.iter().map(ToString::to_string).collect());
 
-    // Skip covered days.
+    // Skip covered units.
     let mut todo = Vec::new();
-    for f in files {
+    for u in units {
         let ck: Option<Checkpoint> = match kv
-            .get(&key(&req.dataset, &f.date))
+            .get(&key(info.name, ds.name, &u.id))
             .await
             .context("reading checkpoints")?
         {
             Some(v) => serde_json::from_slice(&v).ok(),
             None => None,
         };
+        let unit_want = if u.instruments.is_some() {
+            None
+        } else {
+            want.as_ref()
+        };
         match ck {
-            Some(ck) if !req.force && covered(&ck, &f, want.as_ref()) => {
+            Some(ck) if !req.force && u.complete && covered(&ck, &u, unit_want) => {
                 update(&|p| p.files_skipped += 1)
             }
-            other => todo.push((f, other)),
+            other => todo.push((u, other)),
         }
     }
 
     let keep: Option<Arc<HashSet<InstrumentId>>> = req
+        .plan
         .instruments
         .as_ref()
         .map(|s| Arc::new(s.iter().cloned().collect()));
-    let asset = req.dataset.asset;
-    let mut downloads = futures::stream::iter(todo.into_iter().map(|(file, ck)| {
-        let source = source.clone();
+    let mut downloads = futures::stream::iter(todo.into_iter().map(|(unit, ck)| {
         let keep = keep.clone();
         async move {
-            let bytes = source.get(&file).await?;
-            let size = bytes.len() as u64;
-            let parsed = tokio::task::spawn_blocking(move || {
-                massive::parse_aggs(&bytes, asset, keep.as_deref())
-            })
-            .await
-            .context("parser panicked")??;
-            anyhow::Ok((file, ck, parsed, size))
+            let raw = provider
+                .fetch(ds, &unit)
+                .await
+                .with_context(|| format!("fetching {}", unit.id))?;
+            let bytes: u64 = raw.iter().map(|b| b.len() as u64).sum();
+            let normalized = provider
+                .normalize(ds, &unit, &raw, keep.as_deref())
+                .with_context(|| format!("normalizing {}", unit.id))?;
+            anyhow::Ok((unit, ck, normalized, bytes))
         }
     }))
-    .buffered(concurrency.max(1));
+    .buffered(info.concurrency.max(1));
 
-    // Parsed days wait here and are committed together: one Delta commit per ~64 days instead
-    // of one per day (a commit costs far more than a small day file).
-    let mut pending: Vec<(DayFile, Option<Checkpoint>, RecordBatch, u64, u64, u64)> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
     let mut pending_rows = 0u64;
-    let interval: Interval = req.dataset.interval;
-    let venue = asset.venue();
-    let flush = |pending: Vec<(DayFile, Option<Checkpoint>, RecordBatch, u64, u64, u64)>| async {
+    let mut pending_scope: Option<Option<BTreeSet<InstrumentId>>> = None;
+    let want_ref = &want;
+    let flush = |pending: Vec<Pending>, scope: Option<BTreeSet<InstrumentId>>| async move {
         if pending.is_empty() {
             return anyhow::Ok(());
         }
-        let dates: Vec<String> = pending.iter().map(|p| p.0.date.clone()).collect();
-        let batches = pending.iter().map(|p| p.2.clone()).collect();
-        lake.write_days(batches, interval, venue, &dates, req.instruments.as_ref())
-            .await?;
-        for (file, ck, _, rows, rejected, size) in pending {
-            // Record what this day now holds.
-            let instruments = match (&want, ck) {
-                (None, _) => None,
+        let mut dates: Vec<String> = pending
+            .iter()
+            .flat_map(|p| p.unit.dates.iter().cloned())
+            .collect();
+        dates.sort();
+        dates.dedup();
+        let batches: Vec<RecordBatch> = pending
+            .iter()
+            .flat_map(|p| p.batches.iter().cloned())
+            .collect();
+        lake.replace(
+            batches,
+            &Replace {
+                interval: ds.interval,
+                venue: ds.venue,
+                source: info.name,
+                dates: &dates,
+                only: scope.as_ref(),
+            },
+        )
+        .await?;
+        for p in pending {
+            let instruments = match (want_ref, p.unit.instruments.is_some(), p.ck) {
+                (_, true, _) | (None, _, _) => None,
                 (
                     Some(w),
+                    false,
                     Some(Checkpoint {
                         etag,
                         instruments: Some(mut have),
                     }),
-                ) if etag == file.etag => {
+                ) if etag == p.unit.version => {
                     have.extend(w.iter().cloned());
                     Some(have)
                 }
-                (Some(w), _) => Some(w.clone()),
+                (Some(w), false, _) => Some(w.clone()),
             };
-            let ck = Checkpoint {
-                etag: file.etag.clone(),
-                instruments,
-            };
-            kv.put(&key(&req.dataset, &file.date), &serde_json::to_vec(&ck)?)
+            if p.unit.complete {
+                let ck = Checkpoint {
+                    etag: p.unit.version.clone(),
+                    instruments,
+                };
+                kv.put(
+                    &key(info.name, ds.name, &p.unit.id),
+                    &serde_json::to_vec(&ck)?,
+                )
                 .await
                 .context("writing checkpoint")?;
-            update(&|p| {
-                p.files_done += 1;
-                p.bars += rows;
-                p.rejected += rejected;
-                p.bytes += size;
+            }
+            update(&|pr| {
+                pr.files_done += 1;
+                pr.bars += p.rows;
+                pr.rejected += p.rejected;
+                pr.bytes += p.bytes;
             });
         }
-        tracing::info!(dataset = req.dataset.name, days = dates.len(), first = %dates[0], last = %dates[dates.len() - 1], "imported");
+        tracing::info!(provider = info.name, dataset = ds.name, dates = dates.len(), first = %dates[0], last = %dates[dates.len() - 1], "imported");
         anyhow::Ok(())
     };
     while let Some(item) = downloads.next().await {
         if cancel.load(Ordering::Relaxed) {
-            flush(std::mem::take(&mut pending)).await?;
+            flush(std::mem::take(&mut pending), pending_scope.take().flatten()).await?;
             bail!("cancelled");
         }
-        let (file, ck, parsed, size) = item?;
-        update(&|p| p.current = file.date.clone());
-        let rows = parsed.rows.len() as u64;
-        let batch = bars::to_batch(parsed.rows, interval, venue, &file.date, massive::PROVIDER)?;
-        pending.push((file, ck, batch, rows, parsed.rejected, size));
+        let (unit, ck, normalized, bytes) = item?;
+        update(&|p| p.current = unit.id.clone());
+        // What this unit's write replaces: its own instruments (REST), else the request's filter.
+        let scope = unit
+            .instruments
+            .clone()
+            .or_else(|| req.plan.instruments.clone());
+        if pending_scope.as_ref().is_some_and(|s| *s != scope) {
+            flush(std::mem::take(&mut pending), pending_scope.take().flatten()).await?;
+            pending_rows = 0;
+        }
+        pending_scope = Some(scope);
+        let mut rows = 0u64;
+        let mut batches = Vec::new();
+        for (date, day) in normalized.days {
+            if !unit.dates.contains(&date) {
+                bail!(
+                    "{} returned rows for {date}, outside unit {} ({:?})",
+                    info.name,
+                    unit.id,
+                    unit.dates
+                );
+            }
+            rows += day.len() as u64;
+            if !day.is_empty() {
+                batches.push(bars::to_batch(
+                    day,
+                    ds.interval,
+                    ds.venue,
+                    &date,
+                    info.name,
+                )?);
+            }
+        }
+        pending.push(Pending {
+            unit,
+            ck,
+            batches,
+            rows,
+            rejected: normalized.rejected,
+            bytes,
+        });
         pending_rows += rows;
-        if pending.len() >= FLUSH_DAYS || pending_rows >= FLUSH_ROWS {
-            flush(std::mem::take(&mut pending)).await?;
+        if pending.len() >= FLUSH_UNITS || pending_rows >= FLUSH_ROWS {
+            flush(std::mem::take(&mut pending), pending_scope.take().flatten()).await?;
             pending_rows = 0;
         }
     }
-    flush(pending).await?;
+    flush(pending, pending_scope.flatten()).await?;
     update(&|p| p.current.clear());
     Ok(())
 }
@@ -250,19 +327,21 @@ pub async fn run<K: KvStore>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::massive::tests::gz;
+    use crate::bars::Interval;
+    use crate::massive::{self, tests::gz};
+    use crate::provider::Config;
     use fta_testkit::MemKvStore;
 
     /// Writes a bucket-shaped mirror with `days` of stocks-day files for AAPL and MSFT.
     pub(crate) fn mirror(dir: &std::path::Path, days: &[&str], close: &str) {
-        for (i, d) in days.iter().enumerate() {
+        for d in days {
             let p = dir.join(format!(
                 "us_stocks_sip/day_aggs_v1/{}/{}",
                 &d[..4],
                 &d[5..7]
             ));
             std::fs::create_dir_all(&p).unwrap();
-            let ts = 1_735_776_000_000_000_000i64 + i as i64 * 86_400_000_000_000;
+            let ts = crate::provider::days_from_civil(d).unwrap() * 86_400_000_000_000;
             let body = format!(
                 "ticker,volume,open,close,high,low,window_start,transactions\nAAPL,1000,1,{close},3,0.5,{ts},10\nMSFT,500,2,2.5,3,1,{ts},5\nBAD!,1,1,1,1,1,{ts},1\n"
             );
@@ -275,30 +354,40 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bucket = tmp.path().join("bucket");
         mirror(&bucket, &["2025-01-02", "2025-01-03", "2025-01-06"], "2");
-        let source = FlatFiles::connect(
-            &format!("file://{}", bucket.display()),
-            massive::DEFAULT_BUCKET,
-            None,
-        )
+        let provider = massive::Massive::new(&Config {
+            endpoint: format!("file://{}", bucket.display()),
+            ..Config::default()
+        })
         .unwrap();
         let lake = Lake::new(tmp.path().join("lake"));
         let kv = MemKvStore::default();
         let aapl: InstrumentId = "AAPL.US".parse().unwrap();
+        let dataset = provider.info().dataset("stocks-day").unwrap();
         let mut req = Request {
-            dataset: massive::dataset("stocks-day").unwrap(),
-            from: "2025-01-01".into(),
-            to: "2025-01-31".into(),
-            instruments: Some([aapl.clone()].into()),
+            plan: PlanRequest {
+                dataset,
+                from: "2025-01-01".into(),
+                to: "2025-01-31".into(),
+                instruments: Some([aapl.clone()].into()),
+            },
             force: false,
         };
         let go = |req: Request| {
-            let (source, lake, kv) = (&source, &lake, &kv);
+            let (provider, lake, kv) = (&provider, &lake, &kv);
             async move {
                 let p = Mutex::new(Progress::default());
-                run(source, lake, kv, &req, 2, &p, &AtomicBool::new(false))
+                run(provider, lake, kv, &req, &p, &AtomicBool::new(false))
                     .await
                     .unwrap();
                 p.into_inner().unwrap()
+            }
+        };
+        let read = |from: &'static str, to: &'static str, id: &'static str| {
+            let lake = &lake;
+            async move {
+                lake.bars(&id.parse().unwrap(), Interval::Day, from, to, None)
+                    .await
+                    .unwrap()
             }
         };
         let p = go(req.clone()).await;
@@ -306,31 +395,19 @@ pub(crate) mod tests {
             (p.files_total, p.files_done, p.files_skipped, p.bars),
             (3, 3, 0, 3)
         );
-        assert_eq!(
-            lake.bars(&aapl, Interval::Day, "2025-01-01", "2025-01-31")
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
+        assert_eq!(read("2025-01-01", "2025-01-31", "AAPL.US").await.len(), 3);
 
         // Again: everything is covered.
         let p = go(req.clone()).await;
         assert_eq!((p.files_done, p.files_skipped), (0, 3));
 
         // Widening to every instrument re-imports, and keeps AAPL exactly once per day.
-        req.instruments = None;
+        req.plan.instruments = None;
         let p = go(req.clone()).await;
         assert_eq!((p.files_done, p.bars, p.rejected), (3, 6, 3));
-        assert_eq!(
-            lake.bars(&aapl, Interval::Day, "2025-01-01", "2025-01-31")
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
+        assert_eq!(read("2025-01-01", "2025-01-31", "AAPL.US").await.len(), 3);
         // ...after which a filtered request is covered.
-        req.instruments = Some([aapl.clone()].into());
+        req.plan.instruments = Some([aapl.clone()].into());
         assert_eq!(go(req.clone()).await.files_skipped, 3);
 
         // A republished file (new content → new ETag) is re-imported.
@@ -338,32 +415,22 @@ pub(crate) mod tests {
         let p = go(req.clone()).await;
         assert_eq!((p.files_done, p.files_skipped), (1, 2));
         assert_eq!(
-            lake.bars(&aapl, Interval::Day, "2025-01-02", "2025-01-02")
-                .await
-                .unwrap()[0]
+            read("2025-01-02", "2025-01-02", "AAPL.US").await[0]
                 .close
                 .raw(),
             9_000_000_000
         );
         assert_eq!(
-            lake.bars(
-                &"MSFT.US".parse().unwrap(),
-                Interval::Day,
-                "2025-01-02",
-                "2025-01-02"
-            )
-            .await
-            .unwrap()
-            .len(),
+            read("2025-01-02", "2025-01-02", "MSFT.US").await.len(),
             1,
             "other instruments survive"
         );
 
         // Wrong venue and bad dates are rejected up front.
-        req.instruments = Some(["BTC-USD.CRYPTO".parse().unwrap()].into());
+        req.plan.instruments = Some(["BTC-USD.CRYPTO".parse().unwrap()].into());
         assert!(req.validate().is_err());
-        req.instruments = None;
-        req.from = "2025-1-1".into();
+        req.plan.instruments = None;
+        req.plan.from = "2025-1-1".into();
         assert!(req.validate().is_err());
     }
 }

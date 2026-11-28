@@ -5,17 +5,19 @@
 //! - Jobs run one at a time in the background (each with bounded download concurrency) and are
 //!   persisted: a job that was queued or running when the server stopped resumes on start, and
 //!   day-level checkpoints make the resume lossless (`fta_data::sync`).
-//! - Massive credentials are read from the vault (`providers/massive/s3-access-key`,
-//!   `providers/massive/s3-secret-key`), so the vault must be unsealed while a job downloads.
-//!   `FTA_MASSIVE_ENDPOINT` (default `https://files.massive.com`; `file:///dir` for a local
-//!   mirror) and `FTA_MASSIVE_BUCKET` select the source.
+//! - Providers are the registry's (`fta_data::providers`). Their secrets are read from the vault
+//!   at `providers/<provider>/<secret>` (e.g. `providers/massive/s3-access-key`), so the vault must
+//!   be unsealed while a job downloads. `FTA_<PROVIDER>_ENDPOINT` overrides a provider's endpoint
+//!   (`file:///dir` reads a local mirror where the provider supports it), and
+//!   `FTA_<PROVIDER>_<OPTION>` sets an option (e.g. `FTA_MASSIVE_BUCKET`).
 
 use crate::identity::Identity;
 use crate::vault::Vault;
 use fta_core::InstrumentId;
 use fta_data::bars::Interval;
 use fta_data::lake::Lake;
-use fta_data::massive::{self, Credentials, FlatFiles};
+use fta_data::provider::{Config, PlanRequest, ProviderInfo};
+use fta_data::providers;
 use fta_data::sync::{self, Progress};
 use fta_engine::audit::Outcome;
 use fta_engine::auth::Op;
@@ -30,42 +32,72 @@ use tokio::sync::Notify;
 use tonic::{Request, Response, Status};
 
 const JOB: &str = "data/job/";
-const ACCESS_KEY: &str = "providers/massive/s3-access-key";
-const SECRET_KEY: &str = "providers/massive/s3-secret-key";
-/// Concurrent downloads per job (Massive's flat files tolerate a handful).
-const CONCURRENCY: usize = 4;
-
 fn store_err(e: impl std::fmt::Display) -> Status {
     Status::unavailable(format!("state store: {e}"))
 }
 
-fn endpoint() -> (String, String) {
-    let env = |k: &str, d: &str| {
-        std::env::var(k)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| d.to_owned())
+/// A provider's configuration from the environment (secrets are added from the vault).
+fn env_config(info: &ProviderInfo) -> Config {
+    let prefix = format!("FTA_{}_", info.name.to_ascii_uppercase());
+    let mut cfg = Config {
+        endpoint: info.default_endpoint.to_owned(),
+        ..Config::default()
     };
-    (
-        env("FTA_MASSIVE_ENDPOINT", massive::DEFAULT_ENDPOINT),
-        env("FTA_MASSIVE_BUCKET", massive::DEFAULT_BUCKET),
-    )
+    for (k, v) in std::env::vars() {
+        let Some(opt) = k.strip_prefix(&prefix) else {
+            continue;
+        };
+        if v.is_empty() {
+            continue;
+        }
+        if opt == "ENDPOINT" {
+            cfg.endpoint = v;
+        } else {
+            cfg.options.insert(opt.to_ascii_lowercase(), v);
+        }
+    }
+    cfg
 }
 
-/// Parses `lake:<instrument>:<interval>:<from>..<to>`, e.g. `lake:AAPL.US:1d:2024-01-01..2024-12-31`.
-pub fn parse_lake_dataset(spec: &str) -> Result<(InstrumentId, Interval, String, String), Status> {
+/// A parsed `lake:` dataset name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LakeDataset {
+    /// The instrument.
+    pub instrument: InstrumentId,
+    /// The bar interval.
+    pub interval: Interval,
+    /// First date.
+    pub from: String,
+    /// Last date.
+    pub to: String,
+    /// A specific source (`@alpaca`), else the venue's preferred one.
+    pub source: Option<String>,
+}
+
+/// Parses `lake:<instrument>:<interval>:<from>..<to>[@source]`, e.g.
+/// `lake:AAPL.US:1d:2024-01-01..2024-12-31` or `…..2024-12-31@alpaca`.
+pub fn parse_lake_dataset(spec: &str) -> Result<LakeDataset, Status> {
     let bad = || {
         Status::invalid_argument(format!(
-            "bad lake dataset {spec:?}: use lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>"
+            "bad lake dataset {spec:?}: use lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>[@source]"
         ))
     };
     let rest = spec.strip_prefix("lake:").ok_or_else(bad)?;
     let (rest, range) = rest.rsplit_once(':').ok_or_else(bad)?;
     let (instrument, interval) = rest.rsplit_once(':').ok_or_else(bad)?;
+    let (range, source) = match range.split_once('@') {
+        Some((r, s)) if !s.is_empty() => (r, Some(s.to_owned())),
+        Some(_) => return Err(bad()),
+        None => (range, None),
+    };
     let (from, to) = range.split_once("..").ok_or_else(bad)?;
-    let id: InstrumentId = instrument.parse().map_err(|_| bad())?;
-    let interval: Interval = interval.parse().map_err(|_| bad())?;
-    Ok((id, interval, from.to_owned(), to.to_owned()))
+    Ok(LakeDataset {
+        instrument: instrument.parse().map_err(|_| bad())?,
+        interval: interval.parse().map_err(|_| bad())?,
+        from: from.to_owned(),
+        to: to.to_owned(),
+        source,
+    })
 }
 
 /// Resolves a dataset name to bars: synthetic sets, or `lake:…` from this server's lake.
@@ -73,15 +105,24 @@ pub async fn resolve(data_dir: &Path, name: &str) -> Result<(String, Vec<fta_cor
     if !name.starts_with("lake:") {
         return crate::runs::dataset(name);
     }
-    let (id, interval, from, to) = parse_lake_dataset(name)?;
+    let d = parse_lake_dataset(name)?;
     let bars = Lake::new(data_dir.join("lake"))
-        .bars(&id, interval, &from, &to)
+        .bars(
+            &d.instrument,
+            d.interval,
+            &d.from,
+            &d.to,
+            d.source.as_deref(),
+        )
         .await
-        .map_err(|e| Status::internal(format!("reading the lake: {e:#}")))?;
+        .map_err(|e| Status::failed_precondition(format!("reading the lake: {e:#}")))?;
     if bars.is_empty() {
         return Err(Status::failed_precondition(format!(
-            "the lake has no {} bars for {id} between {from} and {to}; backfill first (fta data sync)",
-            interval.name()
+            "the lake has no {} bars for {} between {} and {}; backfill first (fta data sync)",
+            d.interval.name(),
+            d.instrument,
+            d.from,
+            d.to
         )));
     }
     Ok((name.to_owned(), bars))
@@ -165,20 +206,33 @@ impl<K: KvStore + 'static, C: Clock + 'static> Data<K, C> {
             .map_err(store_err)
     }
 
-    async fn credentials(&self) -> Result<Option<Credentials>, Status> {
-        let read = |p: &'static str| async move {
-            self.vault
-                .load_internal(p)
-                .await
-                .map(|v| v.map(|s| String::from_utf8_lossy(s.expose()).trim().to_owned()))
-        };
-        match (read(ACCESS_KEY).await?, read(SECRET_KEY).await?) {
-            (Some(access_key), Some(secret_key)) => Ok(Some(Credentials {
-                access_key,
-                secret_key,
-            })),
-            _ => Ok(None),
+    /// The provider's secrets from the vault; `None` if any is missing.
+    async fn secrets(
+        &self,
+        info: &ProviderInfo,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, Status> {
+        let mut out = std::collections::BTreeMap::new();
+        for name in info.credentials {
+            let path = format!("providers/{}/{name}", info.name);
+            match self.vault.load_internal(&path).await? {
+                Some(v) => {
+                    out.insert(
+                        (*name).to_owned(),
+                        String::from_utf8_lossy(v.expose()).trim().to_owned(),
+                    );
+                }
+                None => return Ok(None),
+            }
         }
+        Ok(Some(out))
+    }
+
+    /// Whether a provider can run: no secrets needed, a `file://` mirror, or all secrets present
+    /// (`false` too while the vault is sealed).
+    async fn configured(&self, info: &ProviderInfo) -> bool {
+        info.credentials.is_empty()
+            || env_config(info).endpoint.starts_with("file://")
+            || matches!(self.secrets(info).await, Ok(Some(_)))
     }
 
     /// The worker: runs queued jobs one at a time, oldest first. Jobs left `running` by a
@@ -242,7 +296,8 @@ impl<K: KvStore + 'static, C: Clock + 'static> Data<K, C> {
         let _ = self.save(&job).await;
         tracing::info!(job = %job.id, dataset = %job.dataset, from = %job.from, to = %job.to, "backfill started");
         let result = async {
-            let dataset = massive::dataset(&job.dataset).map_err(|e| e.to_string())?;
+            let info = providers::info(&job.provider).map_err(|e| e.to_string())?;
+            let dataset = info.dataset(&job.dataset).map_err(|e| e.to_string())?;
             let instruments = if job.instruments.is_empty() {
                 None
             } else {
@@ -253,29 +308,42 @@ impl<K: KvStore + 'static, C: Clock + 'static> Data<K, C> {
                         .collect::<Result<BTreeSet<_>, _>>()?,
                 )
             };
-            let (endpoint, bucket) = endpoint();
-            let creds = if endpoint.starts_with("file://") {
-                None
-            } else {
-                self.credentials()
+            let mut cfg = env_config(&info);
+            if !info.credentials.is_empty() && !cfg.endpoint.starts_with("file://") {
+                cfg.secrets = self
+                    .secrets(&info)
                     .await
                     .map_err(|s| s.message().to_owned())?
-            };
-            let source =
-                FlatFiles::connect(&endpoint, &bucket, creds).map_err(|e| format!("{e:#}"))?;
+                    .ok_or_else(|| {
+                        format!(
+                            "{} credentials are missing: store them with {}",
+                            info.name,
+                            info.credentials
+                                .iter()
+                                .map(|c| format!(
+                                    "`fta secret put providers/{}/{c} --stdin`",
+                                    info.name
+                                ))
+                                .collect::<Vec<_>>()
+                                .join(" and ")
+                        )
+                    })?;
+            }
+            let provider = providers::build(info.name, &cfg).map_err(|e| format!("{e:#}"))?;
             let req = sync::Request {
-                dataset,
-                from: job.from.clone(),
-                to: job.to.clone(),
-                instruments,
+                plan: PlanRequest {
+                    dataset,
+                    from: job.from.clone(),
+                    to: job.to.clone(),
+                    instruments,
+                },
                 force: job.force,
             };
             sync::run(
-                &source,
+                provider.as_ref(),
                 &self.lake,
                 self.kv.as_ref(),
                 &req,
-                CONCURRENCY,
                 &progress,
                 &cancel,
             )
@@ -381,26 +449,33 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
     ) -> Result<Response<pb::ProvidersResponse>, Status> {
         let d = &self.0;
         d.id.authorize(&req, Op::DataRead).await?;
-        let (endpoint, _) = endpoint();
-        let configured =
-            endpoint.starts_with("file://") || d.credentials().await.ok().flatten().is_some();
-        let datasets = massive::DATASETS
-            .iter()
-            .map(|ds| pb::DatasetInfo {
-                name: ds.name.into(),
-                interval: ds.interval.name().into(),
-                venue: ds.asset.venue().into(),
-                source: ds.prefix.into(),
-            })
-            .collect();
-        Ok(Response::new(pb::ProvidersResponse {
-            providers: vec![pb::ProviderInfo {
-                name: massive::PROVIDER.into(),
+        let mut providers = Vec::new();
+        for info in providers::catalog() {
+            let datasets = info
+                .datasets
+                .iter()
+                .map(|ds| pb::DatasetInfo {
+                    name: ds.name.into(),
+                    interval: ds.interval.name().into(),
+                    venue: ds.venue.into(),
+                    source: ds.description.into(),
+                    needs_instruments: ds.needs_instruments,
+                })
+                .collect();
+            providers.push(pb::ProviderInfo {
+                name: info.name.into(),
                 datasets,
-                configured,
-                endpoint,
-            }],
-        }))
+                configured: d.configured(&info).await,
+                endpoint: env_config(&info).endpoint,
+                description: info.description.into(),
+                credentials: info
+                    .credentials
+                    .iter()
+                    .map(|c| format!("providers/{}/{c}", info.name))
+                    .collect(),
+            });
+        }
+        Ok(Response::new(pb::ProvidersResponse { providers }))
     }
 
     async fn sync(&self, req: Request<pb::SyncRequest>) -> Result<Response<pb::SyncJob>, Status> {
@@ -415,14 +490,11 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
             r.to,
             r.instruments.join(",")
         );
-        let result = async {
-            if r.provider != massive::PROVIDER {
-                return Err(Status::invalid_argument(format!(
-                    "unknown provider {:?} (available: massive)",
-                    r.provider
-                )));
-            }
-            let dataset = massive::dataset(&r.dataset)
+        let result: Result<pb::SyncJob, Status> = async {
+            let info = providers::info(&r.provider)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let dataset = info
+                .dataset(&r.dataset)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let instruments = r
                 .instruments
@@ -433,10 +505,12 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
                 })
                 .collect::<Result<BTreeSet<_>, _>>()?;
             let check = sync::Request {
-                dataset,
-                from: r.from.clone(),
-                to: r.to.clone(),
-                instruments: (!instruments.is_empty()).then(|| instruments.clone()),
+                plan: PlanRequest {
+                    dataset,
+                    from: r.from.clone(),
+                    to: r.to.clone(),
+                    instruments: (!instruments.is_empty()).then(|| instruments.clone()),
+                },
                 force: r.force,
             };
             check
@@ -547,6 +621,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
             .map_err(|e| Status::internal(format!("reading the lake: {e:#}")))?
             .into_iter()
             .map(|c| pb::CoverageEntry {
+                source: c.source.clone(),
                 interval: c.interval,
                 venue: c.venue,
                 first: c.first,
@@ -586,11 +661,22 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
                 r.to
             },
         );
-        let bars = d
+        let lake_err =
+            |e: anyhow::Error| Status::failed_precondition(format!("reading the lake: {e:#}"));
+        let wanted = (!r.source.is_empty()).then_some(r.source.as_str());
+        let source = d
             .lake
-            .bars(&id, interval, &from, &to)
+            .pick_source(&id, interval, &from, &to, wanted)
             .await
-            .map_err(|e| Status::internal(format!("reading the lake: {e:#}")))?;
+            .map_err(lake_err)?;
+        let bars = match &source {
+            Some(src) => d
+                .lake
+                .bars(&id, interval, &from, &to, Some(src))
+                .await
+                .map_err(lake_err)?,
+            None => Vec::new(),
+        };
         let limit = match r.limit {
             0 => 1000,
             n => n.min(100_000) as usize,
@@ -607,7 +693,11 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
                 volume: b.volume.raw(),
             })
             .collect();
-        Ok(Response::new(pb::BarsResponse { bars, total }))
+        Ok(Response::new(pb::BarsResponse {
+            bars,
+            total,
+            source: source.unwrap_or_default(),
+        }))
     }
 }
 
@@ -617,13 +707,24 @@ mod tests {
 
     #[test]
     fn lake_dataset_names() {
-        let (id, iv, from, to) =
-            parse_lake_dataset("lake:BRK.B.US:1d:2024-01-01..2024-12-31").unwrap();
+        let d = parse_lake_dataset("lake:BRK.B.US:1d:2024-01-01..2024-12-31").unwrap();
         assert_eq!(
-            (id.to_string().as_str(), iv, from.as_str(), to.as_str()),
-            ("BRK.B.US", Interval::Day, "2024-01-01", "2024-12-31")
+            (
+                d.instrument.to_string().as_str(),
+                d.interval,
+                d.from.as_str(),
+                d.to.as_str(),
+                d.source
+            ),
+            ("BRK.B.US", Interval::Day, "2024-01-01", "2024-12-31", None)
+        );
+        let d = parse_lake_dataset("lake:AAPL.US:1m:2024-01-01..2024-01-31@alpaca").unwrap();
+        assert_eq!(
+            (d.interval, d.source.as_deref()),
+            (Interval::Minute, Some("alpaca"))
         );
         for bad in [
+            "lake:AAPL.US:1d:a..b@",
             "lake:AAPL.US:1d",
             "lake:AAPL.US:2d:a..b",
             "lake:AAPL:1d:a..b",
