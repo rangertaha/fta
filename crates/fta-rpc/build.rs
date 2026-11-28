@@ -10,6 +10,7 @@ const PROTOS: &[&str] = &[
     "fta/api/v1/remote.proto",
     "fta/api/v1/run.proto",
     "fta/api/v1/deployment.proto",
+    "fta/api/v1/data.proto",
     "fta/host/v1/host.proto",
 ];
 

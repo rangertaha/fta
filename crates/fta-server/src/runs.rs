@@ -296,7 +296,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
             ));
         }
         let params_json = params.to_string();
-        let (dataset_name, bars) = dataset(&r.dataset)?;
+        let (dataset_name, bars) = crate::data::resolve(&self.data_dir, &r.dataset).await?;
         let cfg = SimConfig {
             initial_cash: if r.initial_cash > 0 {
                 r.initial_cash

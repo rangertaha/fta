@@ -1,0 +1,393 @@
+//! `fta data …`: historical-data providers, backfill into the server's lake, coverage and bars.
+
+use crate::Target;
+use crate::rpc::{self, status_err};
+use anyhow::Result;
+use clap::Subcommand;
+use fta_rpc::api::v1 as pb;
+use fta_rpc::api::v1::data_service_client::DataServiceClient;
+use serde_json::{Value, json};
+use std::process::ExitCode;
+use std::time::Duration;
+
+/// Data commands.
+#[derive(Subcommand, Debug)]
+pub enum DataCmd {
+    /// List providers, their datasets, and whether credentials are configured.
+    Providers,
+    /// Backfill a provider's dataset into this server's lake (resumable; re-runs skip covered days).
+    Sync {
+        /// Provider (massive).
+        provider: String,
+        /// Dataset, e.g. stocks-day, stocks-minute, crypto-day, crypto-minute (see `fta data providers`).
+        dataset: String,
+        /// First date, YYYY-MM-DD.
+        #[arg(long)]
+        from: String,
+        /// Last date, YYYY-MM-DD (default: today).
+        #[arg(long)]
+        to: Option<String>,
+        /// Only these instruments, e.g. AAPL.US,MSFT.US or BTC-USD.CRYPTO (default: all).
+        #[arg(long, value_delimiter = ',')]
+        instruments: Vec<String>,
+        /// Re-import days that are already covered.
+        #[arg(long)]
+        force: bool,
+        /// Return as soon as the job is queued instead of following its progress.
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Backfill jobs, newest first.
+    Jobs {
+        /// Number of jobs.
+        #[arg(long, short = 'n', default_value_t = 20)]
+        limit: u32,
+    },
+    /// Cancel a queued or running backfill job.
+    Cancel {
+        /// Job id.
+        id: String,
+    },
+    /// What the lake holds, per interval and venue.
+    Coverage,
+    /// Show bars from the lake.
+    Bars {
+        /// Instrument, e.g. AAPL.US.
+        instrument: String,
+        /// Interval: 1m, 1h or 1d.
+        #[arg(default_value = "1d")]
+        interval: String,
+        /// First date, YYYY-MM-DD.
+        #[arg(long)]
+        from: Option<String>,
+        /// Last date, YYYY-MM-DD.
+        #[arg(long)]
+        to: Option<String>,
+        /// The most recent N bars in range.
+        #[arg(long, short = 'n', default_value_t = 20)]
+        limit: u32,
+    },
+}
+
+/// A job as JSON (CLI `--json` and MCP share this shape).
+pub fn job_json(j: &pb::SyncJob) -> Value {
+    let r = j.request.clone().unwrap_or_default();
+    json!({
+        "id": j.id, "state": j.state, "error": j.error,
+        "provider": r.provider, "dataset": r.dataset, "from": r.from, "to": r.to,
+        "instruments": r.instruments, "force": r.force,
+        "files_total": j.files_total, "files_done": j.files_done, "files_skipped": j.files_skipped,
+        "bars": j.bars, "rejected": j.rejected, "bytes": j.bytes, "current": j.current,
+        "created_by": j.created_by,
+    })
+}
+
+/// Coverage as JSON.
+pub fn coverage_json(c: &[pb::CoverageEntry]) -> Value {
+    json!({ "coverage": c.iter().map(|e| json!({
+        "interval": e.interval, "venue": e.venue, "first": e.first, "last": e.last,
+        "days": e.days, "instruments": e.instruments, "bars": e.bars,
+    })).collect::<Vec<_>>() })
+}
+
+/// Bars as JSON (decimal strings for prices, like everywhere else).
+pub fn bars_json(instrument: &str, interval: &str, r: &pb::BarsResponse) -> Value {
+    let d = |v: i64| fta_core::Price::from_raw(v).to_string();
+    json!({
+        "instrument_id": instrument, "interval": interval, "total": r.total,
+        "bars": r.bars.iter().map(|b| json!({
+            "ts_event_ns": b.ts_event_ns, "open": d(b.open), "high": d(b.high), "low": d(b.low),
+            "close": d(b.close), "volume": fta_core::Qty::from_raw(b.volume).to_string(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Today's UTC date.
+#[allow(clippy::disallowed_methods)] // A default for a user-facing flag, not trading logic.
+pub fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, m, d) = civil(secs);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// A UTC timestamp (ns) as `YYYY-MM-DD HH:MM`.
+pub fn utc(ns: i64) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    let (y, m, d) = civil(secs);
+    let tod = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        tod / 3_600,
+        tod % 3_600 / 60
+    )
+}
+
+/// Civil date from Unix seconds (Howard Hinnant's days-to-civil).
+fn civil(secs: i64) -> (i64, i64, i64) {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn mib(b: u64) -> String {
+    format!("{:.1} MiB", b as f64 / 1_048_576.0)
+}
+
+fn line(j: &pb::SyncJob) -> String {
+    let r = j.request.clone().unwrap_or_default();
+    let what = if r.instruments.is_empty() {
+        "all instruments".to_owned()
+    } else {
+        r.instruments.join(",")
+    };
+    format!(
+        "{} {:<9} {} {} {}..{} ({what}) · files {}/{} (+{} skipped) · {} bars · {}{}",
+        j.id,
+        j.state,
+        r.provider,
+        r.dataset,
+        r.from,
+        r.to,
+        j.files_done,
+        j.files_total.saturating_sub(j.files_skipped),
+        j.files_skipped,
+        j.bars,
+        mib(j.bytes),
+        if j.error.is_empty() {
+            String::new()
+        } else {
+            format!(" · error: {}", j.error)
+        }
+    )
+}
+
+/// `fta data …`.
+pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
+    let (ch, b) = rpc::connect(t).await?;
+    let mut c = DataServiceClient::with_interceptor(ch, b);
+    match cmd {
+        DataCmd::Providers => {
+            let ps = c
+                .providers(pb::ProvidersRequest {})
+                .await
+                .map_err(status_err)?
+                .into_inner()
+                .providers;
+            if t.json {
+                println!(
+                    "{}",
+                    json!({ "providers": ps.iter().map(|p| json!({
+                        "name": p.name, "configured": p.configured, "endpoint": p.endpoint,
+                        "datasets": p.datasets.iter().map(|d| json!({ "name": d.name, "interval": d.interval, "venue": d.venue, "source": d.source })).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>() })
+                );
+            } else {
+                for p in &ps {
+                    println!(
+                        "{}  ({}, credentials {})",
+                        p.name,
+                        p.endpoint,
+                        if p.configured {
+                            "configured"
+                        } else {
+                            "MISSING"
+                        }
+                    );
+                    for d in &p.datasets {
+                        println!(
+                            "  {:<16} {:<3} *.{:<7} {}",
+                            d.name, d.interval, d.venue, d.source
+                        );
+                    }
+                    if !p.configured {
+                        println!("\n  store the Flat Files keys (human owner):");
+                        println!("    fta secret put providers/massive/s3-access-key --stdin");
+                        println!("    fta secret put providers/massive/s3-secret-key --stdin");
+                    }
+                }
+            }
+        }
+        DataCmd::Sync {
+            provider,
+            dataset,
+            from,
+            to,
+            instruments,
+            force,
+            detach,
+        } => {
+            let job = c
+                .sync(pb::SyncRequest {
+                    provider,
+                    dataset,
+                    from,
+                    to: to.unwrap_or_else(today),
+                    instruments,
+                    force,
+                })
+                .await
+                .map_err(status_err)?
+                .into_inner();
+            if detach {
+                if t.json {
+                    println!("{}", job_json(&job));
+                } else {
+                    println!("{}", line(&job));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            // Follow the job until it ends.
+            let mut last = String::new();
+            loop {
+                let jobs = c
+                    .jobs(pb::JobsRequest { limit: 200 })
+                    .await
+                    .map_err(status_err)?
+                    .into_inner()
+                    .jobs;
+                let Some(j) = jobs.into_iter().find(|j| j.id == job.id) else {
+                    anyhow::bail!("job {} disappeared", job.id);
+                };
+                let l = line(&j);
+                if !t.json && l != last {
+                    eprintln!("{l}");
+                    last = l;
+                }
+                if matches!(j.state.as_str(), "done" | "failed" | "cancelled") {
+                    if t.json {
+                        println!("{}", job_json(&j));
+                    }
+                    return Ok(if j.state == "done" {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        DataCmd::Jobs { limit } => {
+            let jobs = c
+                .jobs(pb::JobsRequest { limit })
+                .await
+                .map_err(status_err)?
+                .into_inner()
+                .jobs;
+            if t.json {
+                println!(
+                    "{}",
+                    json!({ "jobs": jobs.iter().map(job_json).collect::<Vec<_>>() })
+                );
+            } else if jobs.is_empty() {
+                println!("no backfill jobs (fta data sync massive stocks-day --from 2024-01-01)");
+            } else {
+                for j in &jobs {
+                    println!("{}", line(j));
+                }
+            }
+        }
+        DataCmd::Cancel { id } => {
+            let j = c
+                .cancel_job(pb::CancelJobRequest { id })
+                .await
+                .map_err(status_err)?
+                .into_inner();
+            if t.json {
+                println!("{}", job_json(&j));
+            } else {
+                println!("cancelling {}", j.id);
+            }
+        }
+        DataCmd::Coverage => {
+            let e = c
+                .coverage(pb::CoverageRequest {})
+                .await
+                .map_err(status_err)?
+                .into_inner()
+                .entries;
+            if t.json {
+                println!("{}", coverage_json(&e));
+            } else if e.is_empty() {
+                println!("the lake is empty (fta data sync …)");
+            } else {
+                println!(
+                    "{:<4} {:<8} {:<10} {:<10} {:>6} {:>11} {:>12}",
+                    "INT", "VENUE", "FIRST", "LAST", "DAYS", "INSTRUMENTS", "BARS"
+                );
+                for x in &e {
+                    println!(
+                        "{:<4} {:<8} {:<10} {:<10} {:>6} {:>11} {:>12}",
+                        x.interval, x.venue, x.first, x.last, x.days, x.instruments, x.bars
+                    );
+                }
+            }
+        }
+        DataCmd::Bars {
+            instrument,
+            interval,
+            from,
+            to,
+            limit,
+        } => {
+            let r = c
+                .bars(pb::BarsRequest {
+                    instrument_id: instrument.clone(),
+                    interval: interval.clone(),
+                    from: from.unwrap_or_default(),
+                    to: to.unwrap_or_default(),
+                    limit,
+                })
+                .await
+                .map_err(status_err)?
+                .into_inner();
+            if t.json {
+                println!("{}", bars_json(&instrument, &interval, &r));
+            } else {
+                let d = |v: i64| fta_core::Price::from_raw(v).to_string();
+                println!(
+                    "{instrument} {interval}: {} bars in range, showing {}",
+                    r.total,
+                    r.bars.len()
+                );
+                println!(
+                    "{:<17} {:>12} {:>12} {:>12} {:>12} {:>16}",
+                    "OPEN TIME (UTC)", "OPEN", "HIGH", "LOW", "CLOSE", "VOLUME"
+                );
+                for b in &r.bars {
+                    println!(
+                        "{:<17} {:>12} {:>12} {:>12} {:>12} {:>16}",
+                        utc(b.ts_event_ns),
+                        d(b.open),
+                        d(b.high),
+                        d(b.low),
+                        d(b.close),
+                        fta_core::Qty::from_raw(b.volume)
+                    );
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn today_is_a_date() {
+        let d = super::today();
+        assert_eq!(d.len(), 10);
+        assert!(d.as_str() > "2026-01-01");
+        assert_eq!(super::utc(1_735_776_000_000_000_000), "2025-01-02 00:00");
+        assert_eq!(super::utc(0), "1970-01-01 00:00");
+    }
+}

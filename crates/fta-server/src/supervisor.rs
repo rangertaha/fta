@@ -181,7 +181,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Supervisor<K, C> {
         {
             return Ok(());
         }
-        let (_, bars) = crate::runs::dataset(&spec.dataset)?;
+        let (_, bars) = crate::data::resolve(&self.paths.data_dir, &spec.dataset).await?;
         let live = Arc::new(std::sync::Mutex::new(Live {
             state: "starting",
             ..Live::default()
@@ -623,7 +623,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> DeploymentService for DeploymentA
                 serde_json::from_str(&r.params_json).map_err(|e| Status::invalid_argument(format!("params_json: {e}")))?
             };
             let dataset = if r.dataset.is_empty() { "dev".to_owned() } else { r.dataset.clone() };
-            crate::runs::dataset(&dataset)?;
+            crate::data::resolve(&s.paths.data_dir, &dataset).await?;
             let bytes = std::fs::read(&path).map_err(|e| Status::invalid_argument(e.to_string()))?;
             let spec = Spec {
                 name: r.name.clone(),
