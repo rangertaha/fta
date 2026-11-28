@@ -8,10 +8,10 @@ The modules below are **logical modules**. **Implementation starts with 10 crate
 | `fta-core` | MIT | L0 types (ids, fixed-point, time, market data, orders, errors) |
 | `fta-proto` | MIT | protobuf schemas + codecs (batch/delta, interning, Arrow envelope) |
 | `fta-ta` | MIT | indicators (batch + incremental). Separate because agents need it and it must stay MIT |
-| `fta-spi` | MIT | public extension contracts (§7.2) |
+| `fta-spi` | MIT | **L2 ports** (internal port traits: `Clock`, `BlobStore`, `KvStore`, …) + the public extension contracts (§7.2) |
 | `fta-agent` | MIT | Rust SDK, conformance kit, DAG/bundle runner core |
 | `fta-testkit` | MIT | fakes, port contract suites, synthetic market generators |
-| `fta-engine` | AGPL | **all other L1 logic**: `oms`, `risk`, `simx`, `lease`, `feed`, `sched`, `gates`, `balance`, `manifest`, `shard`, `eval`, `alloc`, `lifecycle`, `experiment`, `search`; plus the **L2 `ports`** traits |
+| `fta-engine` | AGPL | **all other L1 logic**: `oms`, `risk`, `simx`, `lease`, `feed`, `sched`, `gates`, `balance`, `manifest`, `shard`, `eval`, `alloc`, `lifecycle`, `experiment`, `search` (sans-IO; uses no ports) |
 | `fta-server` | AGPL | `ftad`: L3 adapters (feature-gated: `surreal`, `lake`, `raft`, `quic`, `wasm`, `shm`), L4 services, L5 API and host protocol |
 | `fta-cli` | AGPL | `fta` CLI + `fta mcp` |
 | `xtask` | MIT | `new`, `new-plugin`, `layers`, `affected`, `dst` |

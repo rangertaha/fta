@@ -1,32 +1,58 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "xtask"]
+exclude = ["spikes"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.99"
 # Core crates: AGPL-3.0-or-later (LICENSE). SDK and interface crates override
 # this with `license = "MIT"` (LICENSE-MIT): fta-core, fta-proto, fta-ta,
-# fta-spi, fta-agent, fta-testkit, xtask.
+# fta-spi, fta-agent, fta-testkit, xtask. See docs/adr/0002-licensing.md.
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/rangertaha/fta"
 
 [workspace.dependencies]
+# Workspace crates
 fta-core = { path = "crates/fta-core" }
-fta-secrets = { path = "crates/fta-secrets" }
-fta-db = { path = "crates/fta-db" }
-fta-providers = { path = "crates/fta-providers" }
-fta-store = { path = "crates/fta-store" }
+fta-proto = { path = "crates/fta-proto" }
 fta-ta = { path = "crates/fta-ta" }
-fta-mcp = { path = "crates/fta-mcp" }
+fta-spi = { path = "crates/fta-spi" }
+fta-agent = { path = "crates/fta-agent" }
+fta-testkit = { path = "crates/fta-testkit" }
+fta-engine = { path = "crates/fta-engine" }
+fta-server = { path = "crates/fta-server" }
+fta-cli = { path = "crates/fta-cli" }
+
+# External (versions settled by the M0 dependency spike, ADR-0005)
 anyhow = "1"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-dirs = "6"
+pollster = "0.4"
+proptest = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
-toml = "0.9"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Heavy stack, pinned by the M0 dependency spike (docs/adr/0005-dependency-versions.md).
+# Used only by feature-gated adapters in fta-server, from M1 on. DataFusion/Arrow move only when
+# delta-rs moves.
+arrow = "59.3"
+datafusion = "55.3"
+deltalake = { version = "1.1.2", features = ["datafusion"] }
+openraft = "0.10.1"
+parquet = "59.3"
+quinn = "0.11.12"
+surrealdb = { version = "4.0.1", default-features = false, features = ["kv-surrealkv", "kv-mem"] }
+tokio = { version = "1.54", features = ["full"] }
+wasmtime = "51"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

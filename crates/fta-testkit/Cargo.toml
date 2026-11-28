@@ -1,0 +1,19 @@
+[package]
+name = "fta-testkit"
+description = "Test kit for fta: fakes for every port and the shared port contract suites."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+
+[package.metadata.fta]
+layer = "test"
+
+[dependencies]
+fta-core.workspace = true
+fta-spi.workspace = true
+pollster.workspace = true
+
+[lints]
+workspace = true

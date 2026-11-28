@@ -1,0 +1,23 @@
+[package]
+name = "fta-cli"
+description = "fta: the fta command-line client and MCP server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-or-later"
+repository.workspace = true
+
+[package.metadata.fta]
+layer = "app"
+
+[[bin]]
+name = "fta"
+path = "src/main.rs"
+
+[dependencies]
+fta-core.workspace = true
+fta-proto.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

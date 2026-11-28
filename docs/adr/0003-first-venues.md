@@ -14,3 +14,10 @@ The first provider and broker plugins must target venues the owner can legally u
 
 ## Consequences
 Plugins are written against the Coinbase and Kraken APIs first. Examples in the design docs that use `BINANCE` are illustrative only.
+
+## Findings from the M0 check (2026-11-28)
+- **Coinbase Advanced Trade sandbox** (`api-sandbox.coinbase.com/api/v3/brokerage/…`) returns **static, mocked responses** in the production format; there is no real matching. Error cases can be triggered with an `X-Sandbox` header. **Use**: request and response format tests and error-handling tests of the Coinbase broker plugin. **Not usable** for fills, so paper trading stays on fta's simulated paper account.
+- **Coinbase derivatives**: INTX perpetuals reportedly moved to a separate gateway on 2026-10-01. Spot and US futures remain on the Advanced Trade API. The first plugin targets **spot**.
+- **Kraken Spot**: there is no self-service sandbox; a **UAT environment is available on request** through an account manager. **Action**: request UAT access before M4 for order-path tests.
+- **Kraken Futures demo** (`demo-futures.kraken.com`): the developer docs describe it as self-service, but a support article says it was shut down and access now goes through the API team. **Action**: verify when the Kraken plugin starts. It is not on the critical path.
+- **Consequence**: this confirms the paper-trading decision. Sandboxes are used for **contract tests of the broker plugins**, not for paper trading.

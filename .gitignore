@@ -35,3 +35,6 @@ plan.md
 
 # mdBook output
 docs/book/
+
+# Dependency spike build output
+spikes/deps/target/

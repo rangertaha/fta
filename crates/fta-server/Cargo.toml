@@ -1,0 +1,28 @@
+[package]
+name = "fta-server"
+description = "ftad: the fta server daemon (adapters, services, API and host protocol)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-or-later"
+repository.workspace = true
+
+[package.metadata.fta]
+layer = "app"
+
+[[bin]]
+name = "ftad"
+path = "src/main.rs"
+
+[dependencies]
+fta-core.workspace = true
+fta-engine.workspace = true
+fta-proto.workspace = true
+fta-spi.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+fta-testkit.workspace = true
+
+[lints]
+workspace = true

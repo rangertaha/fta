@@ -1,0 +1,17 @@
+[package]
+name = "fta-ta"
+description = "fta technical-analysis indicators (batch and incremental)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+
+[package.metadata.fta]
+layer = "domain"
+
+[dependencies]
+fta-core.workspace = true
+
+[lints]
+workspace = true

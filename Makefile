@@ -8,7 +8,7 @@ MDBOOK_VERSION ?= 0.4.40
 DOCS_DIR       := docs
 
 .DEFAULT_GOAL := help
-.PHONY: help build release test fmt fmt-check clippy check ci clean \
+.PHONY: help build release test fmt fmt-check clippy layers affected check ci clean \
         docs docs-serve docs-clean install-tools
 
 ##@ General
@@ -40,7 +40,13 @@ fmt-check: ## Check formatting without changing files
 clippy: ## Lint with clippy (warnings are errors)
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
-check: fmt-check clippy test ## Run fmt-check, clippy and tests
+layers: ## Check architecture rules (layer order, license boundary, forbidden deps)
+	$(CARGO) xtask layers
+
+affected: ## List crates affected by changes since main (and their dependents)
+	$(CARGO) xtask affected
+
+check: fmt-check layers clippy test ## Run fmt-check, layers, clippy and tests
 
 ci: check docs ## Run everything CI runs (checks + docs build)
 
