@@ -74,7 +74,7 @@ pub fn report_json(r: &pb::RunReport) -> Value {
         "run_id": r.run_id, "kind": r.kind, "agent": r.agent, "agent_hash": r.agent_hash,
         "dataset": r.dataset, "params": serde_json::from_str::<Value>(&r.params_json).unwrap_or(Value::Null),
         "fee_bps": r.fee_bps, "slippage_bps": r.slippage_bps, "principal": r.principal,
-        "started_at_ns": r.started_at_ns, "duration_ms": r.duration_ns / 1_000_000,
+        "started_at_ns": r.started_at_ns, "duration_ms": r.duration_ns / 1_000_000, "sandboxed": r.sandboxed,
         "metrics": { "bars": m.bars, "fills": m.fills, "final_equity": m.final_equity, "total_return": m.total_return,
                      "max_drawdown": m.max_drawdown, "sharpe": m.sharpe, "exposure": m.exposure, "fees": m.fees },
     })
@@ -117,6 +117,14 @@ fn print_report(r: &pb::RunReport) {
     println!(
         "  agent hash  {}",
         &r.agent_hash[..16.min(r.agent_hash.len())]
+    );
+    println!(
+        "  sandbox     {}",
+        if r.sandboxed {
+            "yes (no network, no new privileges, limits)"
+        } else {
+            "NO: unsandboxed run"
+        }
     );
 }
 

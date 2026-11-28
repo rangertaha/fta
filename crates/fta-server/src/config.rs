@@ -21,6 +21,8 @@ pub struct Config {
     pub listen: Option<String>,
     /// Address for the Prometheus `/metrics` endpoint (e.g. `127.0.0.1:9464`); off when `None`.
     pub metrics: Option<String>,
+    /// Whether the agent sandbox is mandatory (`FTA_SANDBOX=required`) or best effort.
+    pub sandbox: crate::sandbox::Policy,
 }
 
 impl Config {
@@ -52,6 +54,7 @@ impl Config {
             vault_kdf: fta_engine::vault::Kdf::DEFAULT,
             listen: None,
             metrics: None,
+            sandbox: crate::sandbox::Policy::from_env(),
         })
     }
 }

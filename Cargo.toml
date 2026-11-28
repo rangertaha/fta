@@ -51,6 +51,7 @@ zeroize = { version = "1.9", features = ["derive"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
 prost = "0.14"
 prost-build = "0.14"
 protox = "0.10"

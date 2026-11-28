@@ -27,7 +27,11 @@ jobs:
         run: cargo xtask layers
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build all binaries (the end-to-end tests drive ftad, fta and the example agents)
+        run: cargo build --workspace --bins --locked
       - name: Tests
+        env:
+          FTA_E2E_REQUIRED: "1"
         run: cargo test --workspace --locked
 
   proto:

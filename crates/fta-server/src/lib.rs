@@ -21,6 +21,7 @@ pub mod pki;
 pub mod remote;
 pub mod runs;
 pub mod runtime;
+pub mod sandbox;
 mod service;
 pub mod vault;
 

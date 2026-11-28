@@ -41,6 +41,7 @@ fn metrics_endpoint() {
             },
             listen: None,
             metrics: Some("127.0.0.1:0".into()),
+            sandbox: fta_server::sandbox::Policy::BestEffort,
         };
         let clock = Arc::new(ManualClock::new(Nanos::from_secs(1_800_000_000).unwrap()));
         let running = daemon::start_with(cfg.clone(), clock, Arc::new(MemKvStore::default()))
