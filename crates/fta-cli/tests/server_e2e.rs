@@ -1327,6 +1327,77 @@ fn massive_backfill_then_backtest_on_lake_data() {
     assert_eq!(b["total"], 200);
     assert_eq!(b["bars"].as_array().unwrap().len(), 5);
 
+    // Indicators on lake bars (causal), the catalog, and read-only SQL with window functions.
+    let ind = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "data",
+            "bars",
+            "AAPL.US",
+            "1d",
+            "-n",
+            "3",
+            "--ind",
+            "sma:5",
+            "--ind",
+            "bbands:20:2:2",
+            "--ind",
+            "fractal",
+        ],
+    );
+    assert!(
+        ind.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ind.stderr)
+    );
+    let iv: serde_json::Value = serde_json::from_str(stdout(&ind).trim()).unwrap();
+    let latest = &iv["bars"][2]["indicators"];
+    assert!(latest["sma(5)"].as_f64().is_some(), "{iv}");
+    assert!(
+        latest["bbands.upper(20,2,2,0)"].as_f64().unwrap()
+            > latest["bbands.lower(20,2,2,0)"].as_f64().unwrap()
+    );
+    let cat = fta(tmp.path(), &ftad, &["--json", "data", "indicators"]);
+    let cv: serde_json::Value = serde_json::from_str(stdout(&cat).trim()).unwrap();
+    assert_eq!(cv["count"], 307);
+    assert!(
+        cv["indicators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["name"] == "fractal" && i["lookahead"] == true)
+    );
+    let q = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "data",
+            "query",
+            "SELECT ts_event, close, rsi(close, 14) OVER (PARTITION BY instrument_id ORDER BY ts_event) AS rsi FROM ohlcv WHERE instrument_id = 'AAPL.US' ORDER BY ts_event DESC",
+            "-n",
+            "5",
+        ],
+    );
+    assert!(q.status.success(), "{}", String::from_utf8_lossy(&q.stderr));
+    let qv: serde_json::Value = serde_json::from_str(stdout(&q).trim()).unwrap();
+    assert_eq!(qv["rows"].as_array().unwrap().len(), 5);
+    let rsi = qv["rows"][0]["rsi"].as_f64().unwrap();
+    assert!((0.0..=100.0).contains(&rsi), "{qv}");
+    assert_eq!(qv["truncated"], true);
+    let ddl = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "data",
+            "query",
+            "CREATE EXTERNAL TABLE x STORED AS CSV LOCATION '/etc/passwd'",
+        ],
+    );
+    assert!(!ddl.status.success(), "DDL must be refused");
+
     // Backtest the agent on the backfilled bars.
     let dataset = format!("lake:AAPL.US:1d:{first}..{last}");
     let t = fta(

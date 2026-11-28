@@ -151,6 +151,25 @@ provider plugin ─► 1. fetch (raw, rate-limited, checkpointed)
 - **Verified against the real bucket** (2025-11-03 files): stocks, crypto (day and minute), forex and indices parse with 0 rejected rows; 200 days are imported in 0.6 s in a debug build.
 - **Not yet**: trades and quotes tables, other providers, pinned datasets (§4.2), compaction, and remote reads (§4.3).
 
+### 4.1.2 Indicators (M3c)
+- **`fta-indicators`** (AGPL, domain layer, no dependencies) holds **307 indicators** in 11 groups (overlap, momentum, volatility, volume, statistic, cycle, candlestick, price, trend, operator, …), ported from the author's `massive-ta`.
+  - Each indicator is a batch function over `f64` slices, plus a registry entry with its name, group, inputs, parameters with defaults, and outputs.
+- **Streaming**: `stream::Stream` runs any indicator one bar at a time.
+  - A parity test checks every indicator: the streamed value equals the batch value at every bar.
+- **Look-ahead**: three textbook definitions use future bars:
+  - `fractal` (confirmed two bars later);
+  - `fcb` (built on fractals);
+  - Ichimoku's `chikou` (the close shifted 26 bars back).
+
+  They are listed in `stream::LOOKAHEAD`, which the parity test keeps exact. fta only ever serves **`stream::causal`**, the value knowable at each bar, so no query, feature or backtest can leak the future.
+- **SQL**: every indicator output is a DataFusion window function over the lake (`fta-data::indicators_sql`, evaluated causally). Examples: `rsi(close, 14)` and `bbands_upper(close, 20)`. Names that collide with built-ins get a `ta_` prefix (`ta_max`).
+- **Interfaces**:
+  - `fta data bars AAPL.US 1d --ind rsi:14 --ind bbands:20:2:2`;
+  - `fta data indicators [search] [--group]`;
+  - `fta data query "SELECT …, rsi(close, 14) OVER (PARTITION BY instrument_id ORDER BY ts_event) FROM ohlcv …"`, which is read-only: DDL, DML and statements are refused;
+  - MCP `data_read` with `indicators`, `catalog` and `sql`.
+- **Agents**: MIT agents can't link the AGPL library. They keep `fta-ta`'s incremental indicators in-process, and will reach the full library through the host's `Ta.Compute`.
+
 ### 4.2 Data for training and testing (developer experience)
 **The canonical data exists to train and test agents.** Humans (CLI, Python) and AI developers (MCP) get it the same way: discover it, pin it, split it, build features and labels, then use it locally or on servers.
 

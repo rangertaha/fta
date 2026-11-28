@@ -3016,6 +3016,7 @@ dependencies = [
  "deltalake",
  "flate2",
  "fta-core",
+ "fta-indicators",
  "fta-spi",
  "fta-testkit",
  "futures",
@@ -3044,6 +3045,10 @@ dependencies = [
  "thiserror 2.0.21",
  "zeroize",
 ]
+
+[[package]]
+name = "fta-indicators"
+version = "0.1.0"
 
 [[package]]
 name = "fta-proto"
@@ -3080,6 +3085,7 @@ dependencies = [
  "fta-core",
  "fta-data",
  "fta-engine",
+ "fta-indicators",
  "fta-proto",
  "fta-rpc",
  "fta-spi",

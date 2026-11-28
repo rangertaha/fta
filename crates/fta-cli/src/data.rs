@@ -69,6 +69,26 @@ pub enum DataCmd {
         /// A specific source (provider); default: the venue's preferred one.
         #[arg(long)]
         source: Option<String>,
+        /// Indicator columns, e.g. --ind rsi:14 --ind bbands:20:2:2 (repeatable; see `fta data indicators`).
+        #[arg(long = "ind")]
+        indicators: Vec<String>,
+    },
+    /// The indicator catalog (307 indicators; parameters and defaults).
+    Indicators {
+        /// Only names containing this.
+        search: Option<String>,
+        /// Only this group (overlap, momentum, volatility, volume, statistic, cycle, candlestick, …).
+        #[arg(long)]
+        group: Option<String>,
+    },
+    /// Read-only SQL over the lake: tables `bars` (fixed-point) and `ohlcv` (floats); indicators are
+    /// window functions, e.g. `rsi(close, 14) OVER (PARTITION BY instrument_id ORDER BY ts_event)`.
+    Query {
+        /// The SQL.
+        sql: String,
+        /// Maximum rows.
+        #[arg(long, short = 'n', default_value_t = 100)]
+        limit: u32,
     },
 }
 
@@ -101,8 +121,18 @@ pub fn bars_json(instrument: &str, interval: &str, r: &pb::BarsResponse) -> Valu
         "bars": r.bars.iter().map(|b| json!({
             "ts_event_ns": b.ts_event_ns, "open": d(b.open), "high": d(b.high), "low": d(b.low),
             "close": d(b.close), "volume": fta_core::Qty::from_raw(b.volume).to_string(),
+            "indicators": r.columns.iter().zip(&b.values).map(|(c, v)| (c.clone(), if v.is_finite() { json!(v) } else { Value::Null })).collect::<serde_json::Map<_, _>>(),
         })).collect::<Vec<_>>(),
     })
+}
+
+/// The indicator catalog as JSON.
+pub fn indicators_json(list: &[pb::IndicatorInfo]) -> Value {
+    json!({ "indicators": list.iter().map(|i| json!({
+        "name": i.name, "group": i.group, "description": i.description, "inputs": i.inputs,
+        "params": i.params.iter().map(|p| json!({ "name": p.name, "default": p.default })).collect::<Vec<_>>(),
+        "outputs": i.outputs, "lookahead": i.lookahead,
+    })).collect::<Vec<_>>(), "count": list.len() })
 }
 
 /// Today's UTC date.
@@ -356,6 +386,7 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
             to,
             limit,
             source,
+            indicators,
         } => {
             let r = c
                 .bars(pb::BarsRequest {
@@ -365,6 +396,7 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
                     to: to.unwrap_or_default(),
                     limit,
                     source: source.unwrap_or_default(),
+                    indicators,
                 })
                 .await
                 .map_err(status_err)?
@@ -379,12 +411,16 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
                     r.total,
                     r.bars.len()
                 );
-                println!(
+                let mut head = format!(
                     "{:<17} {:>12} {:>12} {:>12} {:>12} {:>16}",
                     "OPEN TIME (UTC)", "OPEN", "HIGH", "LOW", "CLOSE", "VOLUME"
                 );
+                for c in &r.columns {
+                    head.push_str(&format!(" {c:>16}"));
+                }
+                println!("{head}");
                 for b in &r.bars {
-                    println!(
+                    let mut line = format!(
                         "{:<17} {:>12} {:>12} {:>12} {:>12} {:>16}",
                         utc(b.ts_event_ns),
                         d(b.open),
@@ -393,6 +429,94 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
                         d(b.close),
                         fta_core::Qty::from_raw(b.volume)
                     );
+                    for v in &b.values {
+                        line.push_str(&if v.is_finite() {
+                            format!(" {v:>16.4}")
+                        } else {
+                            format!(" {:>16}", "-")
+                        });
+                    }
+                    println!("{line}");
+                }
+            }
+        }
+        DataCmd::Indicators { search, group } => {
+            let list = c
+                .indicators(pb::IndicatorsRequest {
+                    group: group.unwrap_or_default(),
+                    search: search.unwrap_or_default(),
+                })
+                .await
+                .map_err(status_err)?
+                .into_inner()
+                .indicators;
+            if t.json {
+                println!("{}", indicators_json(&list));
+            } else {
+                for i in &list {
+                    let params: Vec<String> = i
+                        .params
+                        .iter()
+                        .map(|p| format!("{}={}", p.name, p.default))
+                        .collect();
+                    let outs = if i.outputs.len() > 1 {
+                        format!(" -> {}", i.outputs.join(", "))
+                    } else {
+                        String::new()
+                    };
+                    let warn = if i.lookahead {
+                        "  [look-ahead in textbook form; served causal]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "{:<12} {:<11} {}({}){outs}  {}{warn}",
+                        i.name,
+                        i.group,
+                        i.name,
+                        i.inputs
+                            .iter()
+                            .cloned()
+                            .chain(params)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        i.description
+                    );
+                }
+                println!(
+                    "\n{} indicators. Use: fta data bars AAPL.US 1d --ind rsi:14 --ind bbands:20:2:2",
+                    list.len()
+                );
+            }
+        }
+        DataCmd::Query { sql, limit } => {
+            let r = c
+                .query(pb::QueryRequest { sql, limit })
+                .await
+                .map_err(status_err)?
+                .into_inner();
+            let rows: Value = serde_json::from_str(&r.rows_json).unwrap_or(Value::Null);
+            if t.json {
+                println!(
+                    "{}",
+                    json!({ "columns": r.columns, "rows": rows, "truncated": r.total > u64::from(limit) })
+                );
+            } else {
+                println!("{}", r.columns.join("\t"));
+                for row in rows.as_array().into_iter().flatten() {
+                    let cells: Vec<String> = r
+                        .columns
+                        .iter()
+                        .map(|c| match &row[c] {
+                            Value::Null => "-".into(),
+                            Value::String(s) => s.clone(),
+                            v => v.to_string(),
+                        })
+                        .collect();
+                    println!("{}", cells.join("\t"));
+                }
+                if r.total > u64::from(limit) {
+                    eprintln!("(more rows; raise --limit)");
                 }
             }
         }

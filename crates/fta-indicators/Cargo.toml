@@ -1,0 +1,16 @@
+[package]
+name = "fta-indicators"
+description = "fta indicators: 307 technical-analysis indicators (batch, streaming), ported from massive-ta."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-or-later"
+repository.workspace = true
+
+[package.metadata.fta]
+layer = "domain"
+
+[dependencies]
+
+[lints]
+workspace = true

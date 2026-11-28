@@ -33,3 +33,6 @@ The internal **port traits** (`Clock`, `BlobStore`, `KvStore`, …) live in **`f
 
 ## Amendment (2026-11-28): `fta-data`
 A 12th library crate, **`fta-data`** (AGPL, adapter layer), holds the historical-data providers, the canonical `md.bars` schema, the local Delta lake and backfill. It is split out because it brings the heavy DataFusion and delta-rs stack, which the CLI and the agent SDK must never compile. Only `fta-server` depends on it.
+
+## Amendment (2026-11-28): `fta-indicators`
+A 13th library crate, **`fta-indicators`** (AGPL, domain layer, no dependencies), holds the 307-indicator library ported from the author's `massive-ta`. It stays AGPL by the owner's decision. MIT agents keep `fta-ta` in-process and reach the full library through the host. The SQL window functions live in `fta-data`, because DataFusion is not allowed in the domain layer.

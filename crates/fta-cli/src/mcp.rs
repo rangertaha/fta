@@ -150,7 +150,7 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "additionalProperties": false }),
         ),
         Op::DataRead => (
-            "Read historical data on this server: lake coverage (default), backfill jobs (jobs: true), providers (providers: true), or bars of one instrument (instrument + interval, optional from/to, limit). Backtest on lake data with dataset \"lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>\".",
+            "Read historical data on this server: lake coverage (default), backfill jobs (jobs: true), providers (providers: true), the indicator catalog (catalog: true), a read-only SQL query (sql), or bars of one instrument (instrument + interval, optional from/to, limit, indicators such as [\"rsi:14\"]). Backtest on lake data with dataset \"lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>\".",
             json!({ "type": "object", "properties": {
                 "jobs": { "type": "boolean" },
                 "providers": { "type": "boolean" },
@@ -159,7 +159,12 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "from": { "type": "string" },
                 "to": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100 },
-                "source": { "type": "string", "description": "A specific provider; default: the venue's preferred one." } },
+                "source": { "type": "string", "description": "A specific provider; default: the venue's preferred one." },
+                "indicators": { "type": "array", "items": { "type": "string" }, "description": "Indicator columns on bars, e.g. [\"rsi:14\", \"bbands:20:2:2\", \"macd\"]; causal values." },
+                "catalog": { "type": "boolean", "description": "List the indicator catalog (307 indicators) instead; filter with search/group." },
+                "search": { "type": "string" },
+                "group": { "type": "string" },
+                "sql": { "type": "string", "description": "A read-only SQL query over the lake: tables bars (fixed-point) and ohlcv (floats); indicators are window functions, e.g. rsi(close, 14) OVER (PARTITION BY instrument_id ORDER BY ts_event)." } },
                 "additionalProperties": false }),
         ),
         // Human-only operations have no tool (see `tool_name`).
@@ -511,6 +516,43 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                 );
             }
             if args
+                .get("catalog")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let list = c
+                    .data
+                    .indicators(pb::IndicatorsRequest {
+                        group: str_arg(args, "group").unwrap_or_default().to_owned(),
+                        search: str_arg(args, "search").unwrap_or_default().to_owned(),
+                    })
+                    .await
+                    .map_err(e)?
+                    .into_inner()
+                    .indicators;
+                return Ok(crate::data::indicators_json(&list));
+            }
+            if let Some(sql) = str_arg(args, "sql") {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100)
+                    .clamp(1, 5000) as u32;
+                let r = c
+                    .data
+                    .query(pb::QueryRequest {
+                        sql: sql.to_owned(),
+                        limit,
+                    })
+                    .await
+                    .map_err(e)?
+                    .into_inner();
+                let rows: Value = serde_json::from_str(&r.rows_json).unwrap_or(Value::Null);
+                return Ok(
+                    json!({ "columns": r.columns, "rows": rows, "truncated": r.total > u64::from(limit) }),
+                );
+            }
+            if args
                 .get("providers")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
@@ -543,6 +585,16 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                                 .unwrap_or(100)
                                 .clamp(1, 5000) as u32,
                             source: str_arg(args, "source").unwrap_or_default().to_owned(),
+                            indicators: args
+                                .get("indicators")
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                         })
                         .await
                         .map_err(e)?
