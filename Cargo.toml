@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+# Core crates: AGPL-3.0-or-later (LICENSE). SDK and interface crates override
+# this with `license = "MIT"` (LICENSE-MIT): fta-core, fta-proto, fta-ta,
+# fta-spi, fta-agent, fta-testkit, xtask.
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/rangertaha/fta"
+
+[workspace.dependencies]
+fta-core = { path = "crates/fta-core" }
+fta-secrets = { path = "crates/fta-secrets" }
+fta-db = { path = "crates/fta-db" }
+fta-providers = { path = "crates/fta-providers" }
+fta-store = { path = "crates/fta-store" }
+fta-ta = { path = "crates/fta-ta" }
+fta-mcp = { path = "crates/fta-mcp" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
