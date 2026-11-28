@@ -13,8 +13,12 @@ service DataService {
   rpc CancelJob(CancelJobRequest) returns (SyncJob);
   // What the lake holds.
   rpc Coverage(CoverageRequest) returns (CoverageResponse);
-  // Bars of one instrument from the lake.
+  // Bars of one instrument from the lake, optionally with indicator columns.
   rpc Bars(BarsRequest) returns (BarsResponse);
+  // The indicator catalog.
+  rpc Indicators(IndicatorsRequest) returns (IndicatorsResponse);
+  // A read-only SQL query over the lake (tables bars and ohlcv; indicators as window functions).
+  rpc Query(QueryRequest) returns (QueryResponse);
 }
 
 message ProvidersRequest {}
@@ -112,6 +116,8 @@ message BarsRequest {
   uint32 limit = 5;
   // A specific source; default: the venue's preferred one.
   string source = 6;
+  // Indicator columns, e.g. "rsi:14", "bbands:20:2:2", "macd" (causal values).
+  repeated string indicators = 7;
 }
 
 message LakeBar {
@@ -121,6 +127,8 @@ message LakeBar {
   int64 low = 4;
   int64 close = 5;
   int64 volume = 6;
+  // Indicator values, aligned with BarsResponse.columns (NaN while warming up).
+  repeated double values = 7;
 }
 
 message BarsResponse {
@@ -129,4 +137,47 @@ message BarsResponse {
   uint64 total = 2;
   // The source they came from.
   string source = 3;
+  // Labels of the indicator columns, e.g. "rsi(14)", "bbands.upper(20,2,2)".
+  repeated string columns = 4;
+}
+
+message IndicatorsRequest {
+  // Only this group (overlap, momentum, volatility, volume, …).
+  string group = 1;
+  // Only names containing this.
+  string search = 2;
+}
+
+message IndicatorParam {
+  string name = 1;
+  double default = 2;
+}
+
+message IndicatorInfo {
+  string name = 1;
+  string group = 2;
+  string description = 3;
+  repeated string inputs = 4;
+  repeated IndicatorParam params = 5;
+  repeated string outputs = 6;
+  // Its textbook batch form uses future bars; fta always serves the causal form.
+  bool lookahead = 7;
+}
+
+message IndicatorsResponse {
+  repeated IndicatorInfo indicators = 1;
+}
+
+message QueryRequest {
+  string sql = 1;
+  // Default 100, max 10000.
+  uint32 limit = 2;
+}
+
+message QueryResponse {
+  repeated string columns = 1;
+  // The rows as a JSON array of objects.
+  string rows_json = 2;
+  // Rows returned; limit + 1 when there were more.
+  uint64 total = 3;
 }

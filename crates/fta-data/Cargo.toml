@@ -12,6 +12,7 @@ layer = "adapter"
 
 [dependencies]
 fta-core = { workspace = true, features = ["serde"] }
+fta-indicators.workspace = true
 fta-spi.workspace = true
 anyhow.workspace = true
 bytes = "1"

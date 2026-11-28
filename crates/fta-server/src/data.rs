@@ -681,22 +681,97 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
             0 => 1000,
             n => n.min(100_000) as usize,
         };
-        let total = bars.len() as u64;
-        let bars = bars[bars.len().saturating_sub(limit)..]
+        // Indicators run over the whole range (warm-up uses real history), then truncate.
+        let specs = r
+            .indicators
             .iter()
-            .map(|b| pb::LakeBar {
+            .map(|x| {
+                fta_data::features::Spec::parse(x)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (columns, values) = fta_data::features::compute_all(&specs, &bars);
+        let total = bars.len() as u64;
+        let start = bars.len().saturating_sub(limit);
+        let bars = bars[start..]
+            .iter()
+            .enumerate()
+            .map(|(k, b)| pb::LakeBar {
                 ts_event_ns: b.ts_event.raw(),
                 open: b.open.raw(),
                 high: b.high.raw(),
                 low: b.low.raw(),
                 close: b.close.raw(),
                 volume: b.volume.raw(),
+                values: values.iter().map(|c| c[start + k]).collect(),
             })
             .collect();
         Ok(Response::new(pb::BarsResponse {
             bars,
             total,
+            columns,
             source: source.unwrap_or_default(),
+        }))
+    }
+
+    async fn indicators(
+        &self,
+        req: Request<pb::IndicatorsRequest>,
+    ) -> Result<Response<pb::IndicatorsResponse>, Status> {
+        self.0.id.authorize(&req, Op::DataRead).await?;
+        let r = req.into_inner();
+        let search = r.search.to_ascii_lowercase();
+        let indicators = fta_indicators::registry()
+            .iter()
+            .filter(|d| {
+                (r.group.is_empty() || d.group == r.group)
+                    && (search.is_empty() || d.name.contains(&search))
+            })
+            .map(|d| pb::IndicatorInfo {
+                name: d.name.into(),
+                group: d.group.into(),
+                description: d.description.into(),
+                inputs: d.inputs.iter().map(|x| (*x).into()).collect(),
+                params: d
+                    .params
+                    .iter()
+                    .map(|(n, v)| pb::IndicatorParam {
+                        name: (*n).into(),
+                        default: *v,
+                    })
+                    .collect(),
+                outputs: d.outputs.iter().map(|x| (*x).into()).collect(),
+                lookahead: fta_indicators::stream::looks_ahead(d.name),
+            })
+            .collect();
+        Ok(Response::new(pb::IndicatorsResponse { indicators }))
+    }
+
+    async fn query(
+        &self,
+        req: Request<pb::QueryRequest>,
+    ) -> Result<Response<pb::QueryResponse>, Status> {
+        let d = &self.0;
+        let (p, _) = d.id.authorize(&req, Op::DataRead).await?;
+        let r = req.into_inner();
+        let limit = match r.limit {
+            0 => 100,
+            n => n.min(10_000) as usize,
+        };
+        let result = d.lake.query(&r.sql, limit).await;
+        let detail: String = r.sql.chars().take(200).collect();
+        let outcome = if result.is_ok() {
+            Outcome::Allowed
+        } else {
+            Outcome::Failed
+        };
+        d.id.record(&p.name, "data.query", outcome, &detail).await?;
+        let (columns, rows_json, total) =
+            result.map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+        Ok(Response::new(pb::QueryResponse {
+            columns,
+            rows_json,
+            total,
         }))
     }
 }

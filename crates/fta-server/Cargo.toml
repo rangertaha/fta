@@ -25,6 +25,7 @@ clap.workspace = true
 fta-core.workspace = true
 fta-data.workspace = true
 fta-engine.workspace = true
+fta-indicators.workspace = true
 fta-proto.workspace = true
 fta-rpc.workspace = true
 fta-spi.workspace = true

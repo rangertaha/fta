@@ -150,12 +150,14 @@ impl Lake {
         Ok(table.version().unwrap_or(0))
     }
 
-    /// A DataFusion session with `bars` registered (`None` while the lake is empty).
+    /// A DataFusion session with `bars` and every indicator function registered (`None` while
+    /// the lake is empty).
     pub async fn session(&self) -> Result<Option<SessionContext>> {
         let Some(table) = self.open_bars().await? else {
             return Ok(None);
         };
         let ctx = SessionContext::new();
+        crate::indicators_sql::register_all(&ctx);
         table.update_datafusion_session(&ctx.state())?;
         ctx.register_table("bars", table.table_provider().await?)?;
         Ok(Some(ctx))
@@ -270,6 +272,61 @@ impl Lake {
             ])?
             .sort(vec![col("ts_event").sort(true, false)])?;
         bars::from_batches(&df.collect().await?, interval)
+    }
+
+    /// Runs a **read-only** SQL query (DDL, DML and statements are refused, so a query can't
+    /// create tables over arbitrary server files or change anything). Tables: `bars` (canonical,
+    /// fixed-point) and `ohlcv` (the same with prices and volume as floats). Every indicator is a
+    /// window function: `rsi(close, 14) OVER (PARTITION BY instrument_id ORDER BY ts_event)`.
+    /// Returns `(columns, rows as a JSON array, row count)`, at most `limit` rows; the count is
+    /// `limit + 1` when there were more.
+    pub async fn query(&self, sql: &str, limit: usize) -> Result<(Vec<String>, String, u64)> {
+        let Some(ctx) = self.session().await? else {
+            bail!("the lake is empty (fta data sync …)");
+        };
+        let view = ctx
+            .sql(
+                "SELECT instrument_id, \"interval\", venue, source, date, ts_event, \
+                 CAST(open AS DOUBLE) / 1e9 AS open, CAST(high AS DOUBLE) / 1e9 AS high, \
+                 CAST(low AS DOUBLE) / 1e9 AS low, CAST(close AS DOUBLE) / 1e9 AS close, \
+                 CAST(volume AS DOUBLE) / 1e9 AS volume, trades, quality FROM bars",
+            )
+            .await?;
+        ctx.register_table("ohlcv", view.into_view())?;
+        let opts = datafusion::execution::context::SQLOptions::new()
+            .with_allow_ddl(false)
+            .with_allow_dml(false)
+            .with_allow_statements(false);
+        let df = ctx.sql_with_options(sql, opts).await?;
+        let columns: Vec<String> = df
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let batches = df.limit(0, Some(limit + 1))?.collect().await?;
+        let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        // Keep `limit` rows.
+        let mut kept = Vec::new();
+        let mut left = limit;
+        for b in batches {
+            if left == 0 {
+                break;
+            }
+            let take = b.num_rows().min(left);
+            kept.push(b.slice(0, take));
+            left -= take;
+        }
+        let mut w = arrow::json::ArrayWriter::new(Vec::new());
+        for b in &kept {
+            w.write(b)?;
+        }
+        w.finish()?;
+        let mut json = String::from_utf8(w.into_inner())?;
+        if json.is_empty() {
+            json = "[]".into();
+        }
+        Ok((columns, json, total as u64))
     }
 
     /// What the lake holds, per (interval, venue, source).
@@ -454,6 +511,27 @@ mod tests {
             .await
             .is_err()
         );
+
+        // Read-only SQL with indicators.
+        let (cols, rows, n) = lake
+            .query("SELECT ts_event, close, sma(close, 2) OVER (PARTITION BY instrument_id ORDER BY ts_event) AS s FROM ohlcv WHERE instrument_id = 'AAPL.US' AND source = 'massive' ORDER BY ts_event", 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            (cols, n),
+            (vec!["ts_event".to_owned(), "close".into(), "s".into()], 2)
+        );
+        let v: serde_json::Value = serde_json::from_str(&rows).unwrap();
+        assert_eq!(v[1]["s"], serde_json::json!((13e-9 + 11e-9) / 2.0));
+        for bad in [
+            "CREATE EXTERNAL TABLE x STORED AS CSV LOCATION '/etc/passwd'",
+            "INSERT INTO bars SELECT * FROM bars",
+            "SET datafusion.execution.batch_size = 1",
+        ] {
+            assert!(lake.query(bad, 10).await.is_err(), "{bad}");
+        }
+        let (_, _, n) = lake.query("SELECT * FROM bars", 1).await.unwrap();
+        assert_eq!(n, 2, "limit + 1 signals more rows");
 
         let cov = lake.coverage().await.unwrap();
         assert_eq!(cov.len(), 2);
