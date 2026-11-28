@@ -6,6 +6,7 @@
 //! - M1b: the embedded SurrealDB state store, principals and roles, and the hash-chained audit
 //!   log ([`identity`]).
 //! - M1c: the secrets vault ([`vault`]).
+//! - M1d: remote access over mTLS ([`pki`], [`remote`]).
 
 pub mod adapters;
 pub mod clock;
@@ -13,6 +14,8 @@ pub mod config;
 pub mod daemon;
 pub mod identity;
 pub mod lock;
+pub mod pki;
+pub mod remote;
 pub mod runtime;
 mod service;
 pub mod vault;

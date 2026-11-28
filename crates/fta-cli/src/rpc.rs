@@ -10,8 +10,20 @@ use fta_rpc::tonic::transport::Channel;
 /// A channel that attaches the caller's token to every request.
 pub type Ch = InterceptedService<Channel, Bearer>;
 
-/// Connects to the instance's socket, or `None` if no server is listening.
+/// Connects to the instance's socket (or to the `--remote` server over mTLS). Returns `None` if
+/// no local server is listening; a remote that can't be reached is an error, with the cause.
 pub async fn try_connect(t: &Target) -> Result<Option<(Channel, Bearer)>> {
+    if let Some(name) = &t.remote {
+        let profile = crate::remote::load_profile(name)?;
+        let ch = fta_rpc::tls::connect(&profile.addr, &profile.tls)
+            .await
+            .map_err(|e| anyhow!("cannot reach remote {name} at {}: {e:?}", profile.addr))?;
+        // Remote callers are identified by their client certificate; tokens are not used.
+        return Ok(Some((
+            ch,
+            Bearer::new(None).map_err(|s| anyhow!("{}", s.message()))?,
+        )));
+    }
     let bearer = Bearer::from_env().map_err(|s| anyhow!("FTA_TOKEN: {}", s.message()))?;
     Ok(fta_rpc::uds::connect(&t.socket)
         .await

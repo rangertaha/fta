@@ -5,6 +5,7 @@
 //! |---|---|---|
 //! | data dir | `--data-dir`, `FTA_DATA_DIR` | `$XDG_DATA_HOME/fta/<instance>`, else `~/.local/share/fta/<instance>` |
 //! | socket | `--socket`, `FTA_SOCKET` | `$XDG_RUNTIME_DIR/fta/<instance>/ftad.sock`, else `<data dir>/run/ftad.sock` |
+//! | client config (remote profiles) | `FTA_CONFIG_DIR` | `$XDG_CONFIG_HOME/fta`, else `~/.config/fta` |
 
 use std::env;
 use std::path::PathBuf;
@@ -35,6 +36,17 @@ pub fn data_dir(instance: &str) -> Option<PathBuf> {
     let base = non_empty_env("XDG_DATA_HOME")
         .or_else(|| non_empty_env("HOME").map(|h| h.join(".local/share")))?;
     Some(base.join("fta").join(instance))
+}
+
+/// The client configuration directory (`$XDG_CONFIG_HOME/fta`, else `~/.config/fta`), holding
+/// remote profiles under `remotes/<name>/`.
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env("FTA_CONFIG_DIR") {
+        return Some(dir);
+    }
+    let base = non_empty_env("XDG_CONFIG_HOME")
+        .or_else(|| non_empty_env("HOME").map(|h| h.join(".config")))?;
+    Some(base.join("fta"))
 }
 
 /// The client socket for `instance` with data dir `data_dir`, honouring `FTA_SOCKET`.

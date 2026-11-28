@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod paths;
+pub mod tls;
 pub mod uds;
 
 pub use tonic;

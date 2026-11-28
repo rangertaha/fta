@@ -18,6 +18,10 @@ struct Args {
     /// Client socket path [default: $XDG_RUNTIME_DIR/fta/<instance>/ftad.sock].
     #[arg(long, env = "FTA_SOCKET")]
     socket: Option<PathBuf>,
+    /// Accept remote clients over mTLS on this address (e.g. `0.0.0.0:7443`). Needs
+    /// `fta remote init` first.
+    #[arg(long, env = "FTA_LISTEN")]
+    listen: Option<String>,
     /// Log filter, e.g. `info` or `fta_server=debug`.
     #[arg(long, env = "FTA_LOG", default_value = "info")]
     log: String,
@@ -36,7 +40,9 @@ async fn run(args: Args) -> Result<()> {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
 
-    let config = fta_server::config::Config::resolve(args.instance, args.data_dir, args.socket)?;
+    let mut config =
+        fta_server::config::Config::resolve(args.instance, args.data_dir, args.socket)?;
+    config.listen = args.listen;
     let running = fta_server::daemon::start(config).await?;
 
     let mut term = signal(SignalKind::terminate())?;

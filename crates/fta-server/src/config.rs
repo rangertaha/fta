@@ -17,6 +17,8 @@ pub struct Config {
     pub owner: String,
     /// Argon2id cost for new passphrase seals (tests use a cheap setting).
     pub vault_kdf: fta_engine::vault::Kdf,
+    /// Address for the remote mTLS listener (e.g. `0.0.0.0:7443`); off when `None`.
+    pub listen: Option<String>,
 }
 
 impl Config {
@@ -46,6 +48,7 @@ impl Config {
             socket_path,
             owner: crate::identity::owner_name_from_env(),
             vault_kdf: fta_engine::vault::Kdf::DEFAULT,
+            listen: None,
         })
     }
 }

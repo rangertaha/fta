@@ -1,0 +1,56 @@
+// fta client API: remote access over mTLS (fta.api.v1).
+syntax = "proto3";
+
+package fta.api.v1;
+
+// The cluster CA and client certificates for remote access.
+service RemoteService {
+  // Creates the CA (key stored in the vault) and the server certificate (admin, human-only).
+  rpc Init(RemoteInitRequest) returns (RemoteInitResponse);
+  // Issues a client certificate for a principal; the bundle is returned once (admin, human-only).
+  rpc Issue(IssueCertRequest) returns (IssueCertResponse);
+  // Revokes a client certificate by fingerprint, effective immediately (admin, human-only).
+  rpc Revoke(RevokeCertRequest) returns (RevokeCertResponse);
+  // Lists issued client certificates (admin, operator).
+  rpc List(ListCertsRequest) returns (ListCertsResponse);
+}
+
+message RemoteInitRequest {
+  // DNS names and IP addresses clients use to reach this server (certificate SANs).
+  repeated string names = 1;
+}
+
+message RemoteInitResponse {
+  string ca_pem = 1;
+  repeated string names = 2;
+}
+
+message IssueCertRequest {
+  string principal = 1;
+}
+
+message IssueCertResponse {
+  string ca_pem = 1;
+  string cert_pem = 2;
+  // The client's private key. Returned once; never stored by the server.
+  string key_pem = 3;
+  string fingerprint = 4;
+}
+
+message RevokeCertRequest {
+  string fingerprint = 1;
+}
+
+message RevokeCertResponse {}
+
+message ListCertsRequest {}
+
+message CertInfo {
+  string fingerprint = 1;
+  string principal = 2;
+  int64 issued_at_ns = 3;
+}
+
+message ListCertsResponse {
+  repeated CertInfo certs = 1;
+}

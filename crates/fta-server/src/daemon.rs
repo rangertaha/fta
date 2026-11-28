@@ -5,12 +5,14 @@ use crate::clock::SystemClock;
 use crate::config::Config;
 use crate::identity::Identity;
 use crate::lock::DataDirLock;
+use crate::remote::{RemoteApi, TlsFiles};
 use crate::service::{AuditApi, PrincipalApi, ServerApi, ServerInfo};
 use crate::vault::{Vault, VaultApi};
 use anyhow::{Context, Result, bail};
 use fta_rpc::api::v1::audit_service_server::AuditServiceServer;
 use fta_rpc::api::v1::auth_service_server::AuthServiceServer;
 use fta_rpc::api::v1::principal_service_server::PrincipalServiceServer;
+use fta_rpc::api::v1::remote_service_server::RemoteServiceServer;
 use fta_rpc::api::v1::secret_service_server::SecretServiceServer;
 use fta_rpc::api::v1::server_service_server::ServerServiceServer;
 use fta_rpc::api::v1::vault_service_server::VaultServiceServer;
@@ -19,13 +21,17 @@ use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::{Certificate, Identity as TlsIdentity, ServerTlsConfig};
 
 /// A running server.
 pub struct Running {
     socket_path: PathBuf,
+    remote_addr: Option<std::net::SocketAddr>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<Result<()>>,
 }
@@ -34,6 +40,11 @@ impl Running {
     /// The client socket the server listens on.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// The bound mTLS address, if the remote listener is running.
+    pub fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        self.remote_addr
     }
 
     /// Asks the server to stop (idempotent).
@@ -106,6 +117,51 @@ fn prepare(config: &Config) -> Result<DataDirLock> {
     Ok(DataDirLock::acquire(&config.data_dir)?)
 }
 
+/// Every API service, cloneable so each listener gets its own router.
+struct Services<K: KvStore, C: Clock> {
+    server: ServerApi<K, C>,
+    principals: PrincipalApi<K, C>,
+    audit: AuditApi<K, C>,
+    vault: VaultApi<K, C>,
+    remote: RemoteApi<K, C>,
+}
+
+impl<K: KvStore + 'static, C: Clock + 'static> Services<K, C> {
+    fn router(&self, mut builder: tonic::transport::Server) -> tonic::transport::server::Router {
+        builder
+            .add_service(ServerServiceServer::new(self.server.clone()))
+            .add_service(PrincipalServiceServer::new(self.principals.clone()))
+            .add_service(AuditServiceServer::new(self.audit.clone()))
+            .add_service(VaultServiceServer::new(self.vault.clone()))
+            .add_service(SecretServiceServer::new(self.vault.clone()))
+            .add_service(AuthServiceServer::new(self.vault.clone()))
+            .add_service(RemoteServiceServer::new(self.remote.clone()))
+    }
+}
+
+/// Binds the mTLS listener if `--listen` is set and `fta remote init` has created the TLS files.
+async fn bind_remote(config: &Config) -> Result<Option<(TcpListener, ServerTlsConfig)>> {
+    let Some(addr) = &config.listen else {
+        return Ok(None);
+    };
+    let files = TlsFiles::under(&config.data_dir);
+    if !files.exist() {
+        tracing::warn!(listen = %addr, "remote listener disabled: run `fta remote init`, then restart ftad");
+        return Ok(None);
+    }
+    fta_rpc::tls::install_crypto_provider();
+    let tls = ServerTlsConfig::new()
+        .identity(TlsIdentity::from_pem(
+            fs::read(&files.cert)?,
+            fs::read(&files.key)?,
+        ))
+        .client_ca_root(Certificate::from_pem(fs::read(&files.ca)?));
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {addr}"))?;
+    Ok(Some((listener, tls)))
+}
+
 async fn serve<C, K>(
     config: Config,
     lock: DataDirLock,
@@ -118,7 +174,11 @@ where
 {
     let started_at = clock.now();
     let id = Arc::new(Identity::open(kv.clone(), clock, &config.data_dir, &config.owner).await?);
-    let vault = VaultApi(Arc::new(Vault::new(id.clone(), kv, config.vault_kdf)));
+    let vault = VaultApi(Arc::new(Vault::new(
+        id.clone(),
+        kv.clone(),
+        config.vault_kdf,
+    )));
     let step_up: Arc<dyn crate::identity::StepUp> = vault.0.clone();
     id.set_step_up(&step_up);
     drop(step_up);
@@ -144,8 +204,22 @@ where
         id: id.clone(),
         shutdown: shutdown.clone(),
     };
-    let principal_api = PrincipalApi { id: id.clone() };
-    let audit_api = AuditApi { id: id.clone() };
+    let services = Services {
+        server: server_api,
+        principals: PrincipalApi { id: id.clone() },
+        audit: AuditApi { id: id.clone() },
+        vault: vault.clone(),
+        remote: RemoteApi {
+            id: id.clone(),
+            vault: vault.0.clone(),
+            kv: kv.clone(),
+            data_dir: config.data_dir.clone(),
+            instance: config.instance.clone(),
+        },
+    };
+    drop(vault);
+    let remote = bind_remote(&config).await?;
+    let remote_addr = remote.as_ref().map(|(l, _)| l.local_addr()).transpose()?;
 
     tracing::info!(
         version = crate::VERSION,
@@ -154,34 +228,45 @@ where
         socket = %config.socket_path.display(),
         lock = %lock.path().display(),
         owner = %id.owner(),
+        remote = %remote_addr.map(|a| a.to_string()).unwrap_or_else(|| "off".into()),
         "ftad started"
     );
 
     let socket_path = config.socket_path.clone();
     let cleanup_path = socket_path.clone();
+    let mut remote_rx = shutdown_rx.clone();
     let task = tokio::spawn(async move {
-        let served = tonic::transport::Server::builder()
-            .add_service(ServerServiceServer::new(server_api))
-            .add_service(PrincipalServiceServer::new(principal_api))
-            .add_service(AuditServiceServer::new(audit_api))
-            .add_service(VaultServiceServer::new(vault.clone()))
-            .add_service(SecretServiceServer::new(vault.clone()))
-            .add_service(AuthServiceServer::new(vault))
+        let local = services
+            .router(tonic::transport::Server::builder())
             .serve_with_incoming_shutdown(fta_rpc::uds::incoming(listener), async move {
-                // Resolves on the first `true`; an error means every sender is gone, which also
-                // means stop.
+                // Resolves on the first `true`; an error means every sender is gone: also stop.
                 let _ = shutdown_rx.wait_for(|stop| *stop).await;
-            })
-            .await;
+            });
+        let remote_services = services;
+        let remote = async move {
+            let Some((tcp, tls)) = remote else {
+                return Ok(());
+            };
+            let builder = tonic::transport::Server::builder().tls_config(tls)?;
+            remote_services
+                .router(builder)
+                .serve_with_incoming_shutdown(TcpListenerStream::new(tcp), async move {
+                    let _ = remote_rx.wait_for(|stop| *stop).await;
+                })
+                .await
+        };
+        let (local, remote) = tokio::join!(local, remote);
         let _ = fs::remove_file(&cleanup_path);
         drop(id);
         drop(lock);
         tracing::info!("ftad stopped");
-        served.context("serving the client API")
+        local.context("serving the client API")?;
+        remote.context("serving the remote (mTLS) API")
     });
 
     Ok(Running {
         socket_path,
+        remote_addr,
         shutdown,
         task,
     })

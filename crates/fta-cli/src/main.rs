@@ -9,6 +9,7 @@
 mod auth;
 mod format;
 mod identity;
+mod remote;
 mod rpc;
 mod server;
 mod vault;
@@ -33,6 +34,9 @@ struct Cli {
     /// Print machine-readable JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
+    /// Run against a remote server, using a profile from `fta remote add` (mTLS).
+    #[arg(long, global = true, env = "FTA_REMOTE")]
+    remote: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -60,6 +64,9 @@ enum Command {
     /// Second factor (2FA) for human-only operations.
     #[command(subcommand)]
     Auth(auth::AuthCmd),
+    /// Remote access over mTLS: set up, issue client certificates, manage profiles.
+    #[command(subcommand)]
+    Remote(remote::RemoteCmd),
 }
 
 /// Resolved locations for the selected instance.
@@ -75,6 +82,8 @@ pub struct Target {
     pub explicit: (bool, bool),
     /// JSON output.
     pub json: bool,
+    /// Remote profile name (`--remote`), if any.
+    pub remote: Option<String>,
 }
 
 /// Exit code when the server is not running (as `systemctl status`).
@@ -106,6 +115,7 @@ fn resolve(cli: &Cli) -> anyhow::Result<Target> {
         socket,
         explicit: (cli.data_dir.is_some(), cli.socket.is_some()),
         json: cli.json,
+        remote: cli.remote.clone().filter(|r| !r.is_empty()),
     })
 }
 
@@ -122,6 +132,7 @@ async fn main() -> ExitCode {
             Command::Vault(cmd) => vault::vault(cmd, &target).await,
             Command::Secret(cmd) => vault::secret(cmd, &target).await,
             Command::Auth(cmd) => auth::run(cmd, &target).await,
+            Command::Remote(cmd) => remote::run(cmd, &target).await,
         }
     }
     .await;

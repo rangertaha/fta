@@ -124,13 +124,21 @@ pub enum Op {
     SecretRemove,
     /// Enroll (or replace) one's own second factor (TOTP).
     TotpEnroll,
+    /// Create the cluster CA and server certificate.
+    RemoteInit,
+    /// Issue a client certificate.
+    RemoteIssue,
+    /// Revoke a client certificate.
+    RemoteRevoke,
+    /// List client certificates.
+    RemoteList,
 }
 
 const ANY: &[Role] = &Role::ALL;
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 22] = [
         Self::WhoAmI,
         Self::ServerStatus,
         Self::ServerShutdown,
@@ -149,6 +157,10 @@ impl Op {
         Self::SecretPut,
         Self::SecretRemove,
         Self::TotpEnroll,
+        Self::RemoteInit,
+        Self::RemoteIssue,
+        Self::RemoteRevoke,
+        Self::RemoteList,
     ];
 
     /// Stable name used in the audit log, e.g. `principal.add`.
@@ -172,6 +184,10 @@ impl Op {
             Self::SecretPut => "secret.put",
             Self::SecretRemove => "secret.remove",
             Self::TotpEnroll => "auth.totp_enroll",
+            Self::RemoteInit => "remote.init",
+            Self::RemoteIssue => "remote.issue",
+            Self::RemoteRevoke => "remote.revoke",
+            Self::RemoteList => "remote.list",
         }
     }
 
@@ -186,6 +202,8 @@ impl Op {
                 &[Role::Operator]
             }
             Self::VaultInit | Self::SecretGet | Self::SecretPut | Self::SecretRemove => &[],
+            Self::RemoteInit | Self::RemoteIssue | Self::RemoteRevoke => &[],
+            Self::RemoteList => &[Role::Operator],
         }
     }
 
@@ -208,6 +226,9 @@ impl Op {
                 | Self::SecretPut
                 | Self::SecretRemove
                 | Self::TotpEnroll
+                | Self::RemoteInit
+                | Self::RemoteIssue
+                | Self::RemoteRevoke
         )
     }
 }
