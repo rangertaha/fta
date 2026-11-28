@@ -12,6 +12,7 @@
 //! M2a scope: local agent paths only (remote callers will publish artifacts, M2c), no sandbox yet
 //! (M2b).
 
+use crate::agent_host::{Session, Spawn, recv_timeout, send, spawn};
 use crate::identity::{AuthenticatedBy, Identity};
 use fta_core::{ContentHash, Nanos, Qty, SCALE};
 use fta_engine::audit::Outcome;
@@ -21,52 +22,15 @@ use fta_engine::synth::{self, SynthSpec};
 use fta_rpc::api::v1 as pb;
 use fta_rpc::api::v1::run_service_server::RunService;
 use fta_rpc::host::v1 as hpb;
-use fta_rpc::host::v1::host_service_server::{HostService, HostServiceServer};
 use fta_spi::ports::{Clock, KvStore};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Request, Response, Status};
 
 const RUN: &str = "run/";
-/// How long the agent may take to connect, and to answer each barrier.
-const AGENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn store_err(e: impl std::fmt::Display) -> Status {
     Status::unavailable(format!("state store: {e}"))
-}
-
-type Out = mpsc::Sender<Result<hpb::HostMessage, Status>>;
-/// An accepted agent session: its inbound stream and the outbound sender.
-type Accepted = (Streaming<hpb::AgentMessage>, Out);
-
-/// The host side of one run: hands the agent's session to the run driver.
-struct HostSession {
-    handoff: Mutex<Option<oneshot::Sender<Accepted>>>,
-}
-
-#[tonic::async_trait]
-impl HostService for HostSession {
-    type SessionStream = ReceiverStream<Result<hpb::HostMessage, Status>>;
-
-    async fn session(
-        &self,
-        req: Request<Streaming<hpb::AgentMessage>>,
-    ) -> Result<Response<Self::SessionStream>, Status> {
-        let handoff = self
-            .handoff
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| Status::already_exists("this run already has an agent session"))?;
-        let (tx, rx) = mpsc::channel(256);
-        handoff
-            .send((req.into_inner(), tx))
-            .map_err(|_| Status::unavailable("run ended"))?;
-        Ok(Response::new(ReceiverStream::new(rx)))
-    }
 }
 
 /// Resolves a dataset name to bars.
@@ -141,41 +105,6 @@ impl<K: KvStore, C: Clock> Clone for RunApi<K, C> {
     }
 }
 
-/// Unix socket paths must fit in `sun_path` (108 bytes on Linux, including the terminator).
-const MAX_SOCKET_PATH: usize = 100;
-
-/// Picks a private (0700) directory short enough for an agent host socket named `name`.
-fn host_socket_path(socket_dir: &Path, data_dir: &Path, name: &str) -> Result<PathBuf, Status> {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata(data_dir).map(|m| m.uid()).unwrap_or(0);
-    let mut candidates = vec![socket_dir.join("agents")];
-    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(run).join("fta").join("agents"));
-    }
-    candidates.push(PathBuf::from(format!("/tmp/fta-{uid}")));
-    for dir in candidates {
-        let path = dir.join(name);
-        if path.as_os_str().len() > MAX_SOCKET_PATH {
-            continue;
-        }
-        if std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .is_ok()
-        {
-            // Refuse a pre-existing directory that isn't ours or is open to others.
-            let ok = std::fs::metadata(&dir).is_ok_and(|m| m.uid() == uid && m.mode() & 0o077 == 0);
-            if ok {
-                return Ok(path);
-            }
-        }
-    }
-    Err(Status::internal(
-        "no private directory short enough for an agent socket",
-    ))
-}
-
 fn metrics_pb(m: &fta_engine::backtest::Metrics) -> pb::RunMetrics {
     pb::RunMetrics {
         bars: m.bars,
@@ -229,50 +158,18 @@ impl StoredRun {
     }
 }
 
-async fn recv_timeout(
-    inbound: &mut Streaming<hpb::AgentMessage>,
-    what: &str,
-) -> Result<hpb::AgentMessage, Status> {
-    match tokio::time::timeout(AGENT_TIMEOUT, inbound.message()).await {
-        Err(_) => Err(Status::deadline_exceeded(format!(
-            "agent did not {what} within {}s",
-            AGENT_TIMEOUT.as_secs()
-        ))),
-        Ok(Err(s)) => Err(Status::aborted(format!(
-            "agent stream failed: {}",
-            s.message()
-        ))),
-        Ok(Ok(None)) => Err(Status::aborted(format!(
-            "agent disconnected before it could {what}"
-        ))),
-        Ok(Ok(Some(m))) => Ok(m),
-    }
-}
-
-async fn send(out: &Out, msg: hpb::host_message::Msg) -> Result<(), Status> {
-    out.send(Ok(hpb::HostMessage { msg: Some(msg) }))
-        .await
-        .map_err(|_| Status::aborted("agent disconnected"))
-}
-
 /// Replays `bars` to the connected agent; returns the engine with its fills and equity curve.
 async fn drive(
-    mut inbound: Streaming<hpb::AgentMessage>,
-    out: Out,
-    token: &str,
+    session: Session,
     params_json: &str,
     bars: &[fta_core::Bar],
     cfg: SimConfig,
 ) -> Result<(String, Backtest), Status> {
-    let hello = match recv_timeout(&mut inbound, "say hello").await?.msg {
-        Some(hpb::agent_message::Msg::Hello(h)) => h,
-        _ => return Err(Status::aborted("agent's first message must be Hello")),
-    };
-    if hello.token != token {
-        return Err(Status::unauthenticated(
-            "agent presented a wrong host token",
-        ));
-    }
+    let Session {
+        mut inbound,
+        out,
+        hello,
+    } = session;
     let instruments: Vec<String> = bars
         .first()
         .map(|b| vec![b.instrument_id.to_string()])
@@ -284,6 +181,7 @@ async fn drive(
             mode: "backtest".into(),
             params_json: params_json.to_owned(),
             instruments,
+            positions: Vec::new(),
         }),
     )
     .await?;
@@ -416,86 +314,21 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
         let started = self.id.now();
         let run_id = new_run_id(started)?;
 
-        // Private per-run host socket.
         let run_dir = self.data_dir.join("runs").join(&run_id);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&run_dir)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let socket = host_socket_path(
-            &self.socket_dir,
-            &self.data_dir,
-            &format!("{}.sock", &run_id[10..]),
-        )?;
-        let listener = tokio::net::UnixListener::bind(&socket)
-            .map_err(|e| Status::internal(format!("host socket: {e}")))?;
-        let mut token_bytes = [0u8; 16];
-        getrandom::fill(&mut token_bytes).map_err(|e| Status::internal(e.to_string()))?;
-        let token = fta_engine::vault::hexbytes::encode(&token_bytes);
-        let (handoff_tx, handoff_rx) = oneshot::channel();
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let host = HostSession {
-            handoff: Mutex::new(Some(handoff_tx)),
-        };
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(HostServiceServer::new(host))
-                .serve_with_incoming_shutdown(fta_rpc::uds::incoming(listener), async {
-                    let _ = stop_rx.await;
-                }),
-        );
-
-        let log = std::fs::File::create(run_dir.join("agent.log"))
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let mut command = tokio::process::Command::new(&agent_path);
-        let sandboxed = self
-            .sandbox
-            .apply(&mut command)
-            .map_err(Status::failed_precondition)?;
-        let mut child = command
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("FTA_HOST_SOCKET", &socket)
-            .env("FTA_HOST_TOKEN", &token)
-            .env("FTA_MODE", "backtest")
-            .env("RUST_BACKTRACE", "1")
-            .current_dir(&run_dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(
-                log.try_clone()
-                    .map_err(|e| Status::internal(e.to_string()))?,
-            )
-            .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                Status::invalid_argument(format!(
-                    "cannot start agent {}: {e}",
-                    agent_path.display()
-                ))
-            })?;
-
-        let result = async {
-            let (inbound, out) = tokio::select! {
-                h = handoff_rx => h.map_err(|_| Status::internal("host session closed"))?,
-                _ = tokio::time::sleep(AGENT_TIMEOUT) => return Err(Status::deadline_exceeded("agent did not connect to the host")),
-                exit = child.wait() => return Err(Status::aborted(format!("agent exited before connecting ({}); see {}", exit.map(|s| s.to_string()).unwrap_or_default(), run_dir.join("agent.log").display()))),
-            };
-            drive(inbound, out, &token, &params_json, &bars, cfg).await
-        }
-        .await;
-
-        // Give the agent a moment to exit on Stop, then make sure it's gone.
-        if tokio::time::timeout(Duration::from_secs(2), child.wait())
-            .await
-            .is_err()
-        {
-            let _ = child.kill().await;
-        }
-        let _ = stop_tx.send(());
-        let _ = server.await;
-        let _ = std::fs::remove_file(&socket);
+        let (process, session) = spawn(Spawn {
+            agent_path: &agent_path,
+            work_dir: &run_dir,
+            append_log: false,
+            socket_dir: &self.socket_dir,
+            data_dir: &self.data_dir,
+            sandbox: &self.sandbox,
+            mode: "backtest",
+            id: &run_id[10..],
+        })
+        .await?;
+        let sandboxed = process.sandboxed;
+        let result = drive(session, &params_json, &bars, cfg).await;
+        process.finish().await;
 
         let (agent, bt) = result?;
         let interval_s = bars
@@ -519,8 +352,6 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
         })
     }
 }
-
-use std::os::unix::fs::DirBuilderExt;
 
 #[tonic::async_trait]
 impl<K: KvStore + 'static, C: Clock + 'static> RunService for RunApi<K, C> {
@@ -660,25 +491,5 @@ mod tests {
         ] {
             assert!(dataset(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn host_sockets_stay_short_and_private() {
-        let tmp = tempfile::tempdir().unwrap();
-        let long = tmp.path().join("x".repeat(120));
-        std::fs::create_dir_all(&long).unwrap();
-        let p = host_socket_path(&long, tmp.path(), "abc.sock").unwrap();
-        assert!(p.as_os_str().len() <= MAX_SOCKET_PATH, "{}", p.display());
-        let short = host_socket_path(tmp.path(), tmp.path(), "abc.sock").unwrap();
-        assert!(
-            short.starts_with(tmp.path()),
-            "prefers the client socket's directory"
-        );
-        let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(short.parent().unwrap())
-                .unwrap()
-                .permissions(),
-        );
-        assert_eq!(mode & 0o077, 0);
     }
 }

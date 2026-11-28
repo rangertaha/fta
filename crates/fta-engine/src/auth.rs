@@ -136,13 +136,19 @@ pub enum Op {
     RunBacktest,
     /// Read run reports.
     RunRead,
+    /// Create, start, stop or remove deployments.
+    DeployManage,
+    /// Read deployments and their logs.
+    DeployRead,
+    /// Send a command to a running agent.
+    AgentCall,
 }
 
 const ANY: &[Role] = &Role::ALL;
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::WhoAmI,
         Self::ServerStatus,
         Self::ServerShutdown,
@@ -167,6 +173,9 @@ impl Op {
         Self::RemoteList,
         Self::RunBacktest,
         Self::RunRead,
+        Self::DeployManage,
+        Self::DeployRead,
+        Self::AgentCall,
     ];
 
     /// Stable name used in the audit log, e.g. `principal.add`.
@@ -196,6 +205,9 @@ impl Op {
             Self::RemoteList => "remote.list",
             Self::RunBacktest => "run.backtest",
             Self::RunRead => "run.read",
+            Self::DeployManage => "deploy.manage",
+            Self::DeployRead => "deploy.read",
+            Self::AgentCall => "agent.call",
         }
     }
 
@@ -205,6 +217,9 @@ impl Op {
             Self::WhoAmI | Self::ServerStatus | Self::VaultStatus | Self::TotpEnroll => ANY,
             Self::RunRead => ANY,
             Self::RunBacktest => &[Role::Developer],
+            Self::DeployRead => ANY,
+            Self::DeployManage => &[Role::Trader, Role::Operator],
+            Self::AgentCall => &[Role::Developer, Role::Trader, Role::Operator],
             Self::ServerShutdown => &[Role::Operator],
             Self::PrincipalList | Self::PrincipalAdd | Self::PrincipalRemove => &[],
             Self::AuditList | Self::AuditVerify => &[Role::Operator],

@@ -8,10 +8,12 @@ use crate::lock::DataDirLock;
 use crate::remote::{RemoteApi, TlsFiles};
 use crate::runs::RunApi;
 use crate::service::{AuditApi, PrincipalApi, ServerApi, ServerInfo};
+use crate::supervisor::{DeploymentApi, Supervisor};
 use crate::vault::{Vault, VaultApi};
 use anyhow::{Context, Result, bail};
 use fta_rpc::api::v1::audit_service_server::AuditServiceServer;
 use fta_rpc::api::v1::auth_service_server::AuthServiceServer;
+use fta_rpc::api::v1::deployment_service_server::DeploymentServiceServer;
 use fta_rpc::api::v1::principal_service_server::PrincipalServiceServer;
 use fta_rpc::api::v1::remote_service_server::RemoteServiceServer;
 use fta_rpc::api::v1::run_service_server::RunServiceServer;
@@ -133,6 +135,7 @@ struct Services<K: KvStore, C: Clock> {
     vault: VaultApi<K, C>,
     remote: RemoteApi<K, C>,
     runs: RunApi<K, C>,
+    deployments: DeploymentApi<K, C>,
 }
 
 impl<K: KvStore + 'static, C: Clock + 'static> Services<K, C> {
@@ -146,6 +149,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Services<K, C> {
             .add_service(AuthServiceServer::new(self.vault.clone()))
             .add_service(RemoteServiceServer::new(self.remote.clone()))
             .add_service(RunServiceServer::new(self.runs.clone()))
+            .add_service(DeploymentServiceServer::new(self.deployments.clone()))
     }
 }
 
@@ -225,6 +229,19 @@ where
         id: id.clone(),
         shutdown: shutdown.clone(),
     };
+    let agent_socket_dir = config
+        .socket_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| config.data_dir.clone());
+    let sandbox = crate::sandbox::Sandbox::probe(config.sandbox, crate::sandbox::Limits::default());
+    let supervisor = Arc::new(Supervisor::new(
+        id.clone(),
+        kv.clone(),
+        config.data_dir.clone(),
+        agent_socket_dir.clone(),
+        sandbox.clone(),
+    ));
     let services = Services {
         server: server_api,
         principals: PrincipalApi { id: id.clone() },
@@ -241,16 +258,10 @@ where
             id: id.clone(),
             kv: kv.clone(),
             data_dir: config.data_dir.clone(),
-            socket_dir: config
-                .socket_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| config.data_dir.clone()),
-            sandbox: crate::sandbox::Sandbox::probe(
-                config.sandbox,
-                crate::sandbox::Limits::default(),
-            ),
+            socket_dir: agent_socket_dir,
+            sandbox,
         },
+        deployments: DeploymentApi(supervisor.clone()),
     };
     drop(vault);
     let remote = bind_remote(&config).await?;
@@ -291,6 +302,9 @@ where
             shutdown_rx.clone(),
         ));
     }
+    if let Err(e) = supervisor.restore().await {
+        tracing::error!(error = %e.message(), "restoring deployments");
+    }
     let task = tokio::spawn(async move {
         let local = services
             .router(tonic::transport::Server::builder())
@@ -312,6 +326,8 @@ where
                 .await
         };
         let (local, remote) = tokio::join!(local, remote);
+        supervisor.shutdown().await;
+        drop(supervisor);
         let _ = fs::remove_file(&cleanup_path);
         drop(id);
         drop(lock);

@@ -11,6 +11,7 @@
 //! - M2a: backtests of agent binaries over the host protocol ([`runs`]).
 
 pub mod adapters;
+mod agent_host;
 pub mod clock;
 pub mod config;
 pub mod daemon;
@@ -23,6 +24,7 @@ pub mod runs;
 pub mod runtime;
 pub mod sandbox;
 mod service;
+pub mod supervisor;
 pub mod vault;
 
 /// The server version.
