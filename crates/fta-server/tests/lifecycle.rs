@@ -7,7 +7,7 @@ use fta_rpc::api::v1::server_service_client::ServerServiceClient;
 use fta_rpc::api::v1::{ShutdownRequest, StatusRequest};
 use fta_server::config::Config;
 use fta_server::daemon;
-use fta_testkit::ManualClock;
+use fta_testkit::{ManualClock, MemKvStore};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,19 +17,29 @@ fn config(root: &Path, data: &str) -> Config {
         instance: "test".into(),
         data_dir: root.join(data),
         socket_path: root.join("run").join("ftad.sock"),
+        owner: "alice".into(),
     }
+}
+
+/// Runs a test body on ftad's runtime (large stacks for the embedded state store).
+fn run<F: std::future::Future<Output = ()> + Send + 'static>(f: F) {
+    fta_server::runtime::run(f).unwrap();
 }
 
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-#[tokio::test]
-async fn status_then_shutdown_cleans_up() {
+#[test]
+fn status_then_shutdown_cleans_up() {
+    run(status_then_shutdown_cleans_up_body());
+}
+
+async fn status_then_shutdown_cleans_up_body() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = config(tmp.path(), "data");
     let clock = Arc::new(ManualClock::new(Nanos::from_secs(1_800_000_000).unwrap()));
-    let running = daemon::start_with_clock(cfg.clone(), clock.clone())
+    let running = daemon::start_with(cfg.clone(), clock.clone(), Arc::new(MemKvStore::default()))
         .await
         .unwrap();
 
@@ -64,8 +74,12 @@ async fn status_then_shutdown_cleans_up() {
     again.wait().await.unwrap();
 }
 
-#[tokio::test]
-async fn refuses_a_second_server_on_the_same_data_dir_or_socket() {
+#[test]
+fn refuses_a_second_server_on_the_same_data_dir_or_socket() {
+    run(refuses_body());
+}
+
+async fn refuses_body() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = config(tmp.path(), "data");
     let running = daemon::start(cfg.clone()).await.unwrap();
@@ -85,8 +99,12 @@ async fn refuses_a_second_server_on_the_same_data_dir_or_socket() {
     running.wait().await.unwrap();
 }
 
-#[tokio::test]
-async fn recovers_a_stale_socket_but_never_replaces_a_regular_file() {
+#[test]
+fn recovers_a_stale_socket_but_never_replaces_a_regular_file() {
+    run(stale_socket_body());
+}
+
+async fn stale_socket_body() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = config(tmp.path(), "data");
     std::fs::create_dir_all(cfg.socket_path.parent().unwrap()).unwrap();

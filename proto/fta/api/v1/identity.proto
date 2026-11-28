@@ -1,0 +1,113 @@
+// fta client API: principals and the audit log (fta.api.v1).
+syntax = "proto3";
+
+package fta.api.v1;
+
+// Principals (humans and AI agents) and their roles.
+service PrincipalService {
+  // The principal making this call.
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
+  // All principals (admin).
+  rpc List(ListPrincipalsRequest) returns (ListPrincipalsResponse);
+  // Creates a principal and returns its access token, shown once (admin, human-only).
+  rpc Add(AddPrincipalRequest) returns (AddPrincipalResponse);
+  // Removes a principal and revokes its tokens (admin, human-only).
+  rpc Remove(RemovePrincipalRequest) returns (RemovePrincipalResponse);
+}
+
+// The tamper-evident audit log.
+service AuditService {
+  // Entries, newest first.
+  rpc List(ListAuditRequest) returns (ListAuditResponse);
+  // Verifies the whole hash chain.
+  rpc Verify(VerifyAuditRequest) returns (VerifyAuditResponse);
+}
+
+enum PrincipalKind {
+  PRINCIPAL_KIND_UNSPECIFIED = 0;
+  PRINCIPAL_KIND_HUMAN = 1;
+  PRINCIPAL_KIND_AI = 2;
+}
+
+message Principal {
+  string name = 1;
+  PrincipalKind kind = 2;
+  // Role names: viewer, operator, developer, trader, admin.
+  repeated string roles = 3;
+  // The accountable human (AI principals only).
+  string owner = 4;
+  int64 created_at_ns = 5;
+  bool disabled = 6;
+}
+
+message WhoAmIRequest {}
+
+message WhoAmIResponse {
+  Principal principal = 1;
+  // How the caller was identified: "local-owner" (socket peer) or "token".
+  string authenticated_by = 2;
+}
+
+message ListPrincipalsRequest {}
+
+message ListPrincipalsResponse {
+  repeated Principal principals = 1;
+}
+
+message AddPrincipalRequest {
+  string name = 1;
+  PrincipalKind kind = 2;
+  repeated string roles = 3;
+  string owner = 4;
+}
+
+message AddPrincipalResponse {
+  Principal principal = 1;
+  // Bearer token for this principal. Shown once; only its hash is stored.
+  string token = 2;
+}
+
+message RemovePrincipalRequest {
+  string name = 1;
+}
+
+message RemovePrincipalResponse {}
+
+enum AuditOutcome {
+  AUDIT_OUTCOME_UNSPECIFIED = 0;
+  AUDIT_OUTCOME_ALLOWED = 1;
+  AUDIT_OUTCOME_DENIED = 2;
+  AUDIT_OUTCOME_FAILED = 3;
+}
+
+message AuditEntry {
+  uint64 seq = 1;
+  int64 ts_ns = 2;
+  string principal = 3;
+  string op = 4;
+  AuditOutcome outcome = 5;
+  string detail = 6;
+  string prev_hash = 7;
+  string hash = 8;
+}
+
+message ListAuditRequest {
+  // Maximum entries to return (default 50, max 1000).
+  uint32 limit = 1;
+  // Return entries with seq below this (0 = from the newest).
+  uint64 before_seq = 2;
+}
+
+message ListAuditResponse {
+  repeated AuditEntry entries = 1;
+}
+
+message VerifyAuditRequest {}
+
+message VerifyAuditResponse {
+  bool ok = 1;
+  uint64 entries = 2;
+  // First broken entry when ok is false.
+  uint64 first_bad_seq = 3;
+  string reason = 4;
+}

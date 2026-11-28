@@ -84,3 +84,90 @@ fn start_status_stop() {
         "{log}"
     );
 }
+
+fn fta_as(tmp: &Path, ftad: &Path, token: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fta"))
+        .args(args)
+        .env("FTA_INSTANCE", "e2e")
+        .env("FTA_DATA_DIR", tmp.join("data"))
+        .env("FTA_SOCKET", tmp.join("ftad.sock"))
+        .env("FTA_FTAD_BIN", ftad)
+        .env("FTA_TOKEN", token)
+        .output()
+        .expect("running fta")
+}
+
+#[test]
+fn principals_tokens_and_audit() {
+    let Some(ftad) = ftad_path() else {
+        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+
+    let me = fta(tmp.path(), &ftad, &["--json", "whoami"]);
+    let v: serde_json::Value = serde_json::from_str(stdout(&me).trim()).unwrap();
+    assert_eq!(v["authenticated_by"], "local-owner");
+    assert_eq!(v["principal"]["roles"][0], "admin");
+    let owner = v["principal"]["name"].as_str().unwrap().to_owned();
+
+    let add = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "principal",
+            "add",
+            "claude-dev",
+            "--kind",
+            "ai",
+            "--role",
+            "developer",
+            "--owner",
+            &owner,
+        ],
+    );
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(stdout(&add).trim()).unwrap();
+    let token = v["token"].as_str().unwrap().to_owned();
+
+    let bot = fta_as(tmp.path(), &ftad, &token, &["whoami"]);
+    assert!(stdout(&bot).contains("claude-dev (ai)"), "{}", stdout(&bot));
+    let denied = fta_as(
+        tmp.path(),
+        &ftad,
+        &token,
+        &[
+            "principal",
+            "add",
+            "x",
+            "--kind",
+            "human",
+            "--role",
+            "viewer",
+        ],
+    );
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("human-only"));
+
+    let log = fta(tmp.path(), &ftad, &["audit", "ls", "-n", "50"]);
+    let log = stdout(&log);
+    assert!(
+        log.contains("claude-dev") && log.contains("denied"),
+        "{log}"
+    );
+    let verify = fta(tmp.path(), &ftad, &["audit", "verify"]);
+    assert!(verify.status.success(), "{}", stdout(&verify));
+    assert!(stdout(&verify).contains("hash chain intact"));
+
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}

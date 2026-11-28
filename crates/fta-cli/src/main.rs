@@ -1,9 +1,14 @@
 //! `fta`: the command-line client (and, from M1e, the MCP server `fta mcp`).
 //!
+//! Authentication: local calls act as the server's owner; set `FTA_TOKEN` to act as another
+//! principal (e.g. an AI agent's).
+//!
 //! A thin client of `ftad`: it never touches storage or brokers itself (`cargo xtask layers`
 //! rule 6).
 
 mod format;
+mod identity;
+mod rpc;
 mod server;
 
 use clap::{Parser, Subcommand};
@@ -36,6 +41,14 @@ enum Command {
     /// Manage the local ftad server.
     #[command(subcommand)]
     Server(server::ServerCmd),
+    /// Show who you are to the server (set FTA_TOKEN to act as another principal).
+    Whoami,
+    /// Manage principals (humans and AI agents).
+    #[command(subcommand)]
+    Principal(identity::PrincipalCmd),
+    /// Read and verify the tamper-evident audit log.
+    #[command(subcommand)]
+    Audit(identity::AuditCmd),
 }
 
 /// Resolved locations for the selected instance.
@@ -92,6 +105,9 @@ async fn main() -> ExitCode {
         let target = resolve(&cli)?;
         match cli.command {
             Command::Server(cmd) => server::run(cmd, &target).await,
+            Command::Whoami => identity::whoami(&target).await,
+            Command::Principal(cmd) => identity::principal(cmd, &target).await,
+            Command::Audit(cmd) => identity::audit(cmd, &target).await,
         }
     }
     .await;

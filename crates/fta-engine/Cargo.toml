@@ -11,8 +11,14 @@ repository.workspace = true
 layer = "domain"
 
 [dependencies]
-fta-core.workspace = true
+fta-core = { workspace = true, features = ["serde"] }
+serde.workspace = true
+thiserror.workspace = true
 fta-ta.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

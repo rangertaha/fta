@@ -13,6 +13,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Client API socket (its directory is created with mode 0700, the socket with 0600).
     pub socket_path: PathBuf,
+    /// Name for the local owner principal, used on first start only (default: `$USER`).
+    pub owner: String,
 }
 
 impl Config {
@@ -40,6 +42,7 @@ impl Config {
             instance,
             data_dir,
             socket_path,
+            owner: crate::identity::owner_name_from_env(),
         })
     }
 }

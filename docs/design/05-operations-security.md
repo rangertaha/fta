@@ -5,6 +5,17 @@
 - One op definition (`fta-api`) generates the gRPC service, the CLI and the MCP tools. A CI parity test checks coverage, with the human-only ops (§3.5) as explicit exceptions.
 - Clients connect over UDS locally and mTLS remotely. Roles: `viewer`, `operator`, `developer`, `trader`, `admin`, granted to **human or AI principals** (§6.5). Every op is audited, with its trace ID and principal.
 
+### 6.1.1 Identity as implemented (M1b)
+- **Socket peer check**: every call's Unix-socket peer uid (`SO_PEERCRED`) must equal the owner of the data directory. Other users are rejected before anything else, on top of the socket's 0600 permissions.
+- **Bearer tokens**: a call carrying `authorization: Bearer <token>` (`FTA_TOKEN` in the CLI) acts as that token's principal. Tokens are 256-bit random values, shown once on `fta principal add`; only their SHA-256 is stored. Removing a principal revokes its tokens.
+- **Local owner**: calls without a token act as the local owner, a human `admin` created on first start from `$USER`.
+- **Authorization**: `fta_engine::auth` (pure rules, property-tested):
+  - AI principals can't hold `admin`, need a human owner, and are denied human-only operations;
+  - disabled principals are denied everything.
+- **Audit**: `fta_engine::audit` is a **hash chain**. Every call, allowed, denied or failed, is appended. `fta audit verify` checks the chain, and **ftad refuses to start on a broken log**.
+- **Storage**: SurrealDB 4.x embedded (SurrealKV) under `<data>/state`, through the `KvStore` port.
+- **Known limit until M1c/M1d**: a process running as the same OS user can omit the token and act as the owner. Human-only operations get interactive step-up authentication (TOTP or hardware key) with the vault work.
+
 ### 6.2 Observability (from M1)
 - **OpenTelemetry traces** for agent → order manager → Raft → gateway → broker, and for client → server → agent.
 - **Prometheus metrics**: feed lag, order round-trip time, Raft commit latency, lease renewals, gateway error rates, agent CPU and memory, job queue depth.

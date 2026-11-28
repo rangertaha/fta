@@ -3,11 +3,14 @@
 
 use crate::clock::SystemClock;
 use crate::config::Config;
+use crate::identity::Identity;
 use crate::lock::DataDirLock;
-use crate::service::{ServerApi, ServerInfo};
+use crate::service::{AuditApi, PrincipalApi, ServerApi, ServerInfo};
 use anyhow::{Context, Result, bail};
+use fta_rpc::api::v1::audit_service_server::AuditServiceServer;
+use fta_rpc::api::v1::principal_service_server::PrincipalServiceServer;
 use fta_rpc::api::v1::server_service_server::ServerServiceServer;
-use fta_spi::ports::Clock;
+use fta_spi::ports::{Clock, KvStore};
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -74,18 +77,43 @@ fn clear_stale_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Starts the server: locks the data directory, binds the socket and begins serving.
+/// Starts the server: locks the data directory, opens the state store (SurrealKV under
+/// `<data_dir>/state`), binds the socket and begins serving.
+#[cfg(feature = "surreal")]
 pub async fn start(config: Config) -> Result<Running> {
-    start_with_clock(config, Arc::new(SystemClock::default())).await
+    use crate::adapters::surreal::SurrealKvStore;
+    let lock = prepare(&config)?;
+    let kv = SurrealKvStore::open(&config.data_dir.join("state")).await?;
+    serve(config, lock, Arc::new(SystemClock::default()), Arc::new(kv)).await
 }
 
-/// Like [`start`], with an injected clock (tests use a `ManualClock`).
-pub async fn start_with_clock<C: Clock + 'static>(
-    config: Config,
-    clock: Arc<C>,
-) -> Result<Running> {
+/// Like [`start`], with an injected clock and state store (tests use fakes).
+pub async fn start_with<C, K>(config: Config, clock: Arc<C>, kv: Arc<K>) -> Result<Running>
+where
+    C: Clock + 'static,
+    K: KvStore + 'static,
+{
+    let lock = prepare(&config)?;
+    serve(config, lock, clock, kv).await
+}
+
+fn prepare(config: &Config) -> Result<DataDirLock> {
     create_private_dir(&config.data_dir)?;
-    let lock = DataDirLock::acquire(&config.data_dir)?;
+    Ok(DataDirLock::acquire(&config.data_dir)?)
+}
+
+async fn serve<C, K>(
+    config: Config,
+    lock: DataDirLock,
+    clock: Arc<C>,
+    kv: Arc<K>,
+) -> Result<Running>
+where
+    C: Clock + 'static,
+    K: KvStore + 'static,
+{
+    let started_at = clock.now();
+    let id = Arc::new(Identity::open(kv, clock, &config.data_dir, &config.owner).await?);
 
     let socket_dir = config
         .socket_path
@@ -98,16 +126,18 @@ pub async fn start_with_clock<C: Clock + 'static>(
     fs::set_permissions(&config.socket_path, Permissions::from_mode(0o600))?;
 
     let (shutdown, mut shutdown_rx) = watch::channel(false);
-    let api = ServerApi {
+    let server_api = ServerApi {
         info: ServerInfo {
             instance: config.instance.clone(),
             data_dir: config.data_dir.display().to_string(),
             socket_path: config.socket_path.display().to_string(),
-            started_at: clock.now(),
+            started_at,
         },
-        clock,
+        id: id.clone(),
         shutdown: shutdown.clone(),
     };
+    let principal_api = PrincipalApi { id: id.clone() };
+    let audit_api = AuditApi { id: id.clone() };
 
     tracing::info!(
         version = crate::VERSION,
@@ -115,6 +145,7 @@ pub async fn start_with_clock<C: Clock + 'static>(
         data_dir = %config.data_dir.display(),
         socket = %config.socket_path.display(),
         lock = %lock.path().display(),
+        owner = %id.owner(),
         "ftad started"
     );
 
@@ -122,7 +153,9 @@ pub async fn start_with_clock<C: Clock + 'static>(
     let cleanup_path = socket_path.clone();
     let task = tokio::spawn(async move {
         let served = tonic::transport::Server::builder()
-            .add_service(ServerServiceServer::new(api))
+            .add_service(ServerServiceServer::new(server_api))
+            .add_service(PrincipalServiceServer::new(principal_api))
+            .add_service(AuditServiceServer::new(audit_api))
             .serve_with_incoming_shutdown(fta_rpc::uds::incoming(listener), async move {
                 // Resolves on the first `true`; an error means every sender is gone, which also
                 // means stop.
@@ -130,6 +163,7 @@ pub async fn start_with_clock<C: Clock + 'static>(
             })
             .await;
         let _ = fs::remove_file(&cleanup_path);
+        drop(id);
         drop(lock);
         tracing::info!("ftad stopped");
         served.context("serving the client API")
