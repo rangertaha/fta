@@ -37,6 +37,7 @@ pub fn info() -> ProviderInfo {
         name: PROVIDER,
         description: "Coinbase Advanced Trade public candles (spot); no key",
         credentials: &[],
+        optional_credentials: false,
         default_endpoint: "https://api.coinbase.com",
         concurrency: 4,
         datasets: vec![

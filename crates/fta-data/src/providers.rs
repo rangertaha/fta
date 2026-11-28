@@ -11,6 +11,8 @@ pub fn catalog() -> Vec<ProviderInfo> {
         crate::coinbase::info(),
         crate::binance::info(),
         crate::kraken::info(),
+        crate::alpaca::info(),
+        crate::databento::info(),
     ]
 }
 
@@ -36,6 +38,8 @@ pub fn build(name: &str, cfg: &Config) -> Result<Provider> {
         crate::coinbase::PROVIDER => Arc::new(crate::coinbase::Coinbase::new(cfg)?),
         crate::binance::PROVIDER => Arc::new(crate::binance::Binance::new(cfg)?),
         crate::kraken::PROVIDER => Arc::new(crate::kraken::Kraken::new(cfg)?),
+        crate::alpaca::PROVIDER => Arc::new(crate::alpaca::Alpaca::new(cfg)?),
+        crate::databento::PROVIDER => Arc::new(crate::databento::Databento::new(cfg)?),
         other => bail!("unknown provider {other:?}"),
     })
 }
@@ -78,7 +82,7 @@ mod tests {
                 assert_eq!(b.info().name, p.name);
             }
         }
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 6);
         assert!(build("nope", &Config::default()).is_err());
     }
 }

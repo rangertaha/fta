@@ -168,6 +168,16 @@ All three need no key, and their requests must name instruments.
   - All pass the conformance kit.
   - Average BTC daily close for January 2025: Coinbase 100,004.67 vs Kraken 99,993.10.
 
+### 4.1.1c Stocks and professional data (M3e)
+| Provider | Datasets | Credentials | Notes |
+|---|---|---|---|
+| `alpaca` | `stocks-1m`, `stocks-1h`, `stocks-1d` → `AAPL.US` (source `alpaca`); `crypto-1m`, `crypto-1h`, `crypto-1d` → `BTC-USD.ALPACA` | `providers/alpaca/api-key-id` and `api-secret-key`; **optional** (crypto works without) | SIP feed (free plan: older than 15 minutes; `FTA_ALPACA_FEED=iex` otherwise); raw prices; RFC 3339 times; daily stock bars at New York midnight; paged |
+| `databento` | `glbx`, `xnas`, `xnys`, `dbeq` × `-1m`, `-1h`, `-1d` → e.g. `ESZ5.GLBX`, `ES.c.0.GLBX` (continuous), `AAPL.XNAS` | `providers/databento/api-key` | **Cost guard**: `plan` prices the whole request (`metadata.get_cost`) and refuses above `FTA_DATABENTO_MAX_COST` (USD, default 0), stating the price. CSV with `pretty_px`; on roll days a continuous symbol keeps one bar per minute |
+
+- **Verified live**: Alpaca crypto (991 one-minute bars on 2025-01-02; Alpaca only emits bars for minutes with trades).
+- **Not yet verified live, because they need the owner's keys**: Alpaca stocks and Databento. The parsers follow the documented formats, and ignored live tests are ready (`ALPACA_KEY_ID`/`ALPACA_SECRET_KEY`, `DATABENTO_API_KEY`).
+- **Sources for `US`**: Massive is preferred, then Alpaca, then Databento. Use `@alpaca` or `--source alpaca` to pick one explicitly.
+
 ### 4.1.2 Indicators (M3c)
 - **`fta-indicators`** (AGPL, domain layer, no dependencies) holds **307 indicators** in 11 groups (overlap, momentum, volatility, volume, statistic, cycle, candlestick, price, trend, operator, …), ported from the author's `massive-ta`.
   - Each indicator is a batch function over `f64` slices, plus a registry entry with its name, group, inputs, parameters with defaults, and outputs.

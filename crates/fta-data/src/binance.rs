@@ -44,6 +44,7 @@ pub fn info() -> ProviderInfo {
         name: PROVIDER,
         description: "Binance public data (data.binance.vision): spot klines from daily and monthly files; no key",
         credentials: &[],
+        optional_credentials: false,
         default_endpoint: "https://data.binance.vision",
         concurrency: 4,
         datasets: vec![

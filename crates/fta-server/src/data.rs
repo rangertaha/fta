@@ -231,6 +231,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Data<K, C> {
     /// (`false` too while the vault is sealed).
     async fn configured(&self, info: &ProviderInfo) -> bool {
         info.credentials.is_empty()
+            || info.optional_credentials
             || env_config(info).endpoint.starts_with("file://")
             || matches!(self.secrets(info).await, Ok(Some(_)))
     }
@@ -310,24 +311,27 @@ impl<K: KvStore + 'static, C: Clock + 'static> Data<K, C> {
             };
             let mut cfg = env_config(&info);
             if !info.credentials.is_empty() && !cfg.endpoint.starts_with("file://") {
-                cfg.secrets = self
-                    .secrets(&info)
-                    .await
-                    .map_err(|s| s.message().to_owned())?
-                    .ok_or_else(|| {
-                        format!(
-                            "{} credentials are missing: store them with {}",
-                            info.name,
-                            info.credentials
-                                .iter()
-                                .map(|c| format!(
-                                    "`fta secret put providers/{}/{c} --stdin`",
-                                    info.name
-                                ))
-                                .collect::<Vec<_>>()
-                                .join(" and ")
-                        )
-                    })?;
+                let missing = || {
+                    format!(
+                        "{} credentials are missing: store them with {}",
+                        info.name,
+                        info.credentials
+                            .iter()
+                            .map(|c| format!(
+                                "`fta secret put providers/{}/{c} --stdin`",
+                                info.name
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    )
+                };
+                match self.secrets(&info).await {
+                    Ok(Some(secrets)) => cfg.secrets = secrets,
+                    // Some datasets work without (e.g. Alpaca crypto): the provider says which don't.
+                    _ if info.optional_credentials => {}
+                    Ok(None) => return Err(missing()),
+                    Err(s) => return Err(s.message().to_owned()),
+                }
             }
             let provider = providers::build(info.name, &cfg).map_err(|e| format!("{e:#}"))?;
             let req = sync::Request {
