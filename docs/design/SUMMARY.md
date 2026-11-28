@@ -14,6 +14,7 @@
 
 # Research and developers
 
+- [AI developer guide](ai-developer-guide.md)
 - [Research methodology and strategy lifecycle](10-research-lifecycle.md)
 - [Three planes and AI-developer architecture](11-ai-research-architecture.md)
 - [Performance architecture](12-performance.md)
