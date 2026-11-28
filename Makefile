@@ -8,7 +8,7 @@ MDBOOK_VERSION ?= 0.4.40
 DOCS_DIR       := docs
 
 .DEFAULT_GOAL := help
-.PHONY: help build release test fmt fmt-check clippy layers affected check ci clean \
+.PHONY: help build release test fmt fmt-check clippy layers affected proto-lint check ci clean \
         docs docs-serve docs-clean install-tools
 
 ##@ General
@@ -45,6 +45,9 @@ layers: ## Check architecture rules (layer order, license boundary, forbidden de
 
 affected: ## List crates affected by changes since main (and their dependents)
 	$(CARGO) xtask affected
+
+proto-lint: ## Lint and format-check the protobuf schemas (needs buf)
+	cd proto && buf lint && buf format -d --exit-code
 
 check: fmt-check layers clippy test ## Run fmt-check, layers, clippy and tests
 

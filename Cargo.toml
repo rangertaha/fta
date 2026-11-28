@@ -48,6 +48,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 zeroize = { version = "1.9", features = ["derive"] }
 
 # RPC and runtime (M1)
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "0.14"
 prost-build = "0.14"
@@ -59,7 +61,7 @@ tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 # Heavy stack, pinned by the M0 dependency spike (docs/adr/0005-dependency-versions.md).
 # Used only by feature-gated adapters in fta-server, from M1 on. DataFusion/Arrow move only when
@@ -82,3 +84,14 @@ missing_docs = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+# Debug info for the heavy dependency stack (SurrealDB, rustls, …) made every test binary 1-2 GB
+# (ADR-0005). Backtraces keep file and line numbers for workspace crates.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"

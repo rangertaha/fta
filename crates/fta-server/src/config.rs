@@ -19,6 +19,8 @@ pub struct Config {
     pub vault_kdf: fta_engine::vault::Kdf,
     /// Address for the remote mTLS listener (e.g. `0.0.0.0:7443`); off when `None`.
     pub listen: Option<String>,
+    /// Address for the Prometheus `/metrics` endpoint (e.g. `127.0.0.1:9464`); off when `None`.
+    pub metrics: Option<String>,
 }
 
 impl Config {
@@ -49,6 +51,7 @@ impl Config {
             owner: crate::identity::owner_name_from_env(),
             vault_kdf: fta_engine::vault::Kdf::DEFAULT,
             listen: None,
+            metrics: None,
         })
     }
 }

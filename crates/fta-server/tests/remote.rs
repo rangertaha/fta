@@ -30,6 +30,7 @@ fn config(root: &Path, listen: Option<&str>) -> Config {
             p: 1,
         },
         listen: listen.map(str::to_owned),
+        metrics: None,
     }
 }
 

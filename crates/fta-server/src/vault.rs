@@ -338,6 +338,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> VaultService for VaultApi<K, C> {
             .await
             .map_err(store_err)?;
         *self.kek.lock().await = Some(kek);
+        self.id.metrics().set_vault_sealed(false);
         self.record(&p.name, Op::VaultInit, Outcome::Allowed, &detail)
             .await?;
         tracing::info!(principal = %p.name, seal = %detail, "vault initialized (unsealed)");
@@ -367,6 +368,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> VaultService for VaultApi<K, C> {
                 match meta.unseal_with_passphrase(pass.expose().as_bytes()) {
                     Ok(kek) => {
                         *self.kek.lock().await = Some(kek);
+                        self.id.metrics().set_vault_sealed(false);
                         Ok(())
                     }
                     Err(_) => Err(Status::permission_denied("wrong passphrase")),
@@ -396,6 +398,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> VaultService for VaultApi<K, C> {
                     match candidate.map(Secret::new) {
                         Some(kek) if meta.accepts(&kek) => {
                             *self.kek.lock().await = Some(kek);
+                            self.id.metrics().set_vault_sealed(false);
                             Ok(())
                         }
                         _ => Err(Status::permission_denied(
@@ -437,6 +440,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> VaultService for VaultApi<K, C> {
     ) -> Result<Response<pb::VaultStatusResponse>, Status> {
         let (p, _) = self.id.authorize(&req, Op::VaultSeal).await?;
         *self.kek.lock().await = None;
+        self.id.metrics().set_vault_sealed(true);
         self.pending.lock().await.clear();
         self.record(&p.name, Op::VaultSeal, Outcome::Allowed, "")
             .await?;

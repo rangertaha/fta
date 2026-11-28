@@ -32,6 +32,7 @@ use tonic::transport::{Certificate, Identity as TlsIdentity, ServerTlsConfig};
 pub struct Running {
     socket_path: PathBuf,
     remote_addr: Option<std::net::SocketAddr>,
+    metrics_addr: Option<std::net::SocketAddr>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<Result<()>>,
 }
@@ -45,6 +46,11 @@ impl Running {
     /// The bound mTLS address, if the remote listener is running.
     pub fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         self.remote_addr
+    }
+
+    /// The bound Prometheus metrics address, if enabled.
+    pub fn metrics_addr(&self) -> Option<std::net::SocketAddr> {
+        self.metrics_addr
     }
 
     /// Asks the server to stop (idempotent).
@@ -173,7 +179,18 @@ where
     K: KvStore + 'static,
 {
     let started_at = clock.now();
-    let id = Arc::new(Identity::open(kv.clone(), clock, &config.data_dir, &config.owner).await?);
+    let metrics = Arc::new(crate::metrics::Metrics::new(started_at));
+    let metrics_clock: Arc<dyn Clock> = clock.clone();
+    let id = Arc::new(
+        Identity::open(
+            kv.clone(),
+            clock,
+            &config.data_dir,
+            &config.owner,
+            metrics.clone(),
+        )
+        .await?,
+    );
     let vault = VaultApi(Arc::new(Vault::new(
         id.clone(),
         kv.clone(),
@@ -220,6 +237,18 @@ where
     drop(vault);
     let remote = bind_remote(&config).await?;
     let remote_addr = remote.as_ref().map(|(l, _)| l.local_addr()).transpose()?;
+    let metrics_listener = match &config.metrics {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding metrics endpoint {addr}"))?,
+        ),
+        None => None,
+    };
+    let metrics_addr = metrics_listener
+        .as_ref()
+        .map(TcpListener::local_addr)
+        .transpose()?;
 
     tracing::info!(
         version = crate::VERSION,
@@ -229,12 +258,21 @@ where
         lock = %lock.path().display(),
         owner = %id.owner(),
         remote = %remote_addr.map(|a| a.to_string()).unwrap_or_else(|| "off".into()),
+        metrics = %metrics_addr.map(|a| a.to_string()).unwrap_or_else(|| "off".into()),
         "ftad started"
     );
 
     let socket_path = config.socket_path.clone();
     let cleanup_path = socket_path.clone();
     let mut remote_rx = shutdown_rx.clone();
+    if let Some(l) = metrics_listener {
+        tokio::spawn(crate::metrics::serve(
+            l,
+            metrics,
+            metrics_clock,
+            shutdown_rx.clone(),
+        ));
+    }
     let task = tokio::spawn(async move {
         let local = services
             .router(tonic::transport::Server::builder())
@@ -267,6 +305,7 @@ where
     Ok(Running {
         socket_path,
         remote_addr,
+        metrics_addr,
         shutdown,
         task,
     })
