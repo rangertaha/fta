@@ -7,6 +7,7 @@
 //!   log ([`identity`]).
 //! - M1c: the secrets vault ([`vault`]).
 //! - M1d: remote access over mTLS ([`pki`], [`remote`]).
+//! - M1f: Prometheus metrics ([`metrics`]) and JSON logs.
 
 pub mod adapters;
 pub mod clock;
@@ -14,6 +15,7 @@ pub mod config;
 pub mod daemon;
 pub mod identity;
 pub mod lock;
+pub mod metrics;
 pub mod pki;
 pub mod remote;
 pub mod runtime;

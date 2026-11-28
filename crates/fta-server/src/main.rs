@@ -22,8 +22,18 @@ struct Args {
     /// `fta remote init` first.
     #[arg(long, env = "FTA_LISTEN")]
     listen: Option<String>,
+    /// Serve Prometheus metrics on this address (e.g. `127.0.0.1:9464`, path `/metrics`).
+    #[arg(long, env = "FTA_METRICS")]
+    metrics: Option<String>,
+    /// Log format: `text` (human) or `json` (one object per line, for log shippers).
+    #[arg(long, env = "FTA_LOG_FORMAT", default_value = "text", value_parser = ["text", "json"])]
+    log_format: String,
     /// Log filter, e.g. `info` or `fta_server=debug`.
-    #[arg(long, env = "FTA_LOG", default_value = "info")]
+    #[arg(
+        long,
+        env = "FTA_LOG",
+        default_value = "info,surrealdb=warn,surrealdb_core=warn,surrealkv=warn"
+    )]
     log: String,
 }
 
@@ -33,16 +43,26 @@ fn main() -> Result<()> {
 }
 
 async fn run(args: Args) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_new(&args.log)?)
-        .with_target(false)
-        // Colour only on a terminal; `fta server start` sends output to a log file.
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
-        .init();
+    let filter = tracing_subscriber::EnvFilter::try_new(&args.log)?;
+    if args.log_format == "json" {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .json()
+            .with_current_span(false)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            // Colour only on a terminal; `fta server start` sends output to a log file.
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            .init();
+    }
 
     let mut config =
         fta_server::config::Config::resolve(args.instance, args.data_dir, args.socket)?;
     config.listen = args.listen;
+    config.metrics = args.metrics;
     let running = fta_server::daemon::start(config).await?;
 
     let mut term = signal(SignalKind::terminate())?;

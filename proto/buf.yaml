@@ -1,0 +1,18 @@
+# Protobuf rules for fta's wire formats (docs/design/01-cluster.md §2.5).
+# Lint runs on every push; breaking-change detection runs on pull requests against main.
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - STANDARD
+  except:
+    # Messages follow Google's API-design (AIP) naming, e.g. ListPrincipalsRequest /
+    # AddPrincipalRequest, instead of buf's <Service><Method>Request.
+    - RPC_REQUEST_STANDARD_NAME
+    - RPC_RESPONSE_STANDARD_NAME
+    # Vault lifecycle RPCs (Status, Unseal, Seal) deliberately share VaultStatusResponse.
+    - RPC_REQUEST_RESPONSE_UNIQUE
+breaking:
+  use:
+    - FILE

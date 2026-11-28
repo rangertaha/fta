@@ -49,6 +49,7 @@ fn config(root: &Path) -> Config {
             p: 1,
         },
         listen: None,
+        metrics: None,
     }
 }
 

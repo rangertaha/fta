@@ -82,6 +82,7 @@ pub struct Identity<K: KvStore, C: Clock> {
     owner: String,
     data_dir_uid: u32,
     chain: Mutex<AuditChain>,
+    metrics: Arc<crate::metrics::Metrics>,
     /// Weak: the vault (which implements `StepUp`) holds this `Identity`; a strong reference
     /// here would be a cycle that keeps both, and the state store, alive forever.
     step_up: OnceLock<Weak<dyn StepUp>>,
@@ -138,6 +139,7 @@ impl<K: KvStore, C: Clock> Identity<K, C> {
         clock: Arc<C>,
         data_dir: &Path,
         default_owner: &str,
+        metrics: Arc<crate::metrics::Metrics>,
     ) -> Result<Self> {
         let data_dir_uid = std::fs::metadata(data_dir)
             .with_context(|| format!("reading {}", data_dir.display()))?
@@ -178,6 +180,7 @@ impl<K: KvStore, C: Clock> Identity<K, C> {
             owner,
             data_dir_uid,
             chain: Mutex::new(head),
+            metrics,
             step_up: OnceLock::new(),
         };
         id.record(&id.owner.clone(), "server.start", Outcome::Allowed, "")
@@ -211,6 +214,13 @@ impl<K: KvStore, C: Clock> Identity<K, C> {
             .await
             .map_err(store_err)?;
         *chain = next;
+        self.metrics.audit_entry();
+        let label = match outcome {
+            Outcome::Allowed => "allowed",
+            Outcome::Denied => "denied",
+            Outcome::Failed => "failed",
+        };
+        self.metrics.request(op, label);
         Ok(())
     }
 
@@ -456,6 +466,11 @@ impl<K: KvStore, C: Clock> Identity<K, C> {
         let entries = Self::load_audit(&self.kv).await.map_err(store_err)?;
         let n = entries.len() as u64;
         Ok((n, audit::verify(&entries).err()))
+    }
+
+    /// The metrics registry.
+    pub fn metrics(&self) -> &crate::metrics::Metrics {
+        &self.metrics
     }
 
     /// The owner principal's name.

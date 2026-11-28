@@ -82,6 +82,12 @@
 - Alerts (phone push via Telegram or ntfy, email, webhook; desktop when the laptop is on): failover, reconcile breaks, a stale feed, a sealed server, kill-switch activation, a gate failure. **Alerts are sent by the cloud servers**, so they arrive while the laptop is off.
 - **Remote emergency halt**: `fta kill …` from any device with a client certificate, or a signed one-time kill link / chat command with 2FA. Only *halting* is possible this way; resume and live approval stay on the interactive human-only path.
 
+#### 6.2.1 As implemented (M1f)
+- **Metrics**: `ftad --metrics <addr>` (or `FTA_METRICS`) serves Prometheus text on `GET /metrics`: `fta_build_info`, `fta_uptime_seconds`, `fta_requests_total{op,outcome}`, `fta_audit_entries_total` and `fta_vault_sealed`. It's off by default, and a small hand-rolled registry with no new dependencies.
+- **Logs**: `--log-format json` (or `FTA_LOG_FORMAT`) for log shippers. The default filter quiets SurrealDB's internals (`FTA_LOG` overrides it).
+- **Protobuf**: `buf lint` (STANDARD, except the AIP-style naming rules) and `buf format` run in CI on every push; `buf breaking` (FILE) runs on pull requests against `main`. Locally: `make proto-lint`.
+- **Deferred: OpenTelemetry trace export.** The OTLP exporter brings its own tonic and rustls versions, which risks the duplicate-stack conflicts ADR-0005 warns about. It will be added once its versions align with the workspace's tonic 0.14. Until then, the audit log plus metrics cover per-call visibility.
+
 ### 6.3 Time
 - **Clock sync is required**: chrony/NTP on every server.
 - ftad measures its offset from its peers and the brokers' server time. Over **100 ms of skew** raises an alarm, and over **max_skew (500 ms)** the node is **excluded from holding leases**.

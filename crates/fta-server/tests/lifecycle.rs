@@ -24,6 +24,7 @@ fn config(root: &Path, data: &str) -> Config {
             p: 1,
         },
         listen: None,
+        metrics: None,
     }
 }
 
