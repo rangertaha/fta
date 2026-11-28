@@ -18,6 +18,11 @@ fn config(root: &Path, data: &str) -> Config {
         data_dir: root.join(data),
         socket_path: root.join("run").join("ftad.sock"),
         owner: "alice".into(),
+        vault_kdf: fta_engine::vault::Kdf {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        },
     }
 }
 

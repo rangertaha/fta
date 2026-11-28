@@ -5,6 +5,7 @@
 //!   (`fta.api.v1`) on a private Unix socket, and shuts down gracefully.
 //! - M1b: the embedded SurrealDB state store, principals and roles, and the hash-chained audit
 //!   log ([`identity`]).
+//! - M1c: the secrets vault ([`vault`]).
 
 pub mod adapters;
 pub mod clock;
@@ -14,6 +15,7 @@ pub mod identity;
 pub mod lock;
 pub mod runtime;
 mod service;
+pub mod vault;
 
 /// The server version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

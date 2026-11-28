@@ -6,8 +6,10 @@
 //!
 //! - [`auth`] (M1b): principals, roles, the operation catalog and authorization rules.
 //! - [`audit`] (M1b): the hash-chained, append-only audit log.
+//! - [`vault`] (M1c): envelope encryption, seals (passphrase, Shamir) and secret records.
 //!
 //! Rules (checked by `cargo xtask layers` and clippy): no I/O, no async runtime, no wall-clock time.
 
 pub mod audit;
 pub mod auth;
+pub mod vault;
