@@ -15,14 +15,22 @@ name = "ftad"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
 fta-core.workspace = true
 fta-engine.workspace = true
 fta-proto.workspace = true
+fta-rpc.workspace = true
 fta-spi.workspace = true
-clap.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 fta-testkit.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

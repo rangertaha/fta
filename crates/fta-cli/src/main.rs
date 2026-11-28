@@ -1,16 +1,105 @@
-//! `fta`: the command-line client and MCP server (`fta mcp`). A thin client of `ftad`.
+//! `fta`: the command-line client (and, from M1e, the MCP server `fta mcp`).
+//!
+//! A thin client of `ftad`: it never touches storage or brokers itself (`cargo xtask layers`
+//! rule 6).
 
-use clap::Parser;
+mod format;
+mod server;
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 /// The fta command-line client.
 #[derive(Parser, Debug)]
-#[command(name = "fta", version, about = "The fta command-line client", long_about = None)]
-struct Args {}
+#[command(name = "fta", version, about, long_about = None)]
+struct Cli {
+    /// Instance name (selects the data directory and socket).
+    #[arg(long, global = true, env = "FTA_INSTANCE")]
+    instance: Option<String>,
+    /// Data directory of the instance.
+    #[arg(long, global = true, env = "FTA_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// Client socket of the instance.
+    #[arg(long, global = true, env = "FTA_SOCKET")]
+    socket: Option<PathBuf>,
+    /// Print machine-readable JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
 
-fn main() {
-    let _args = Args::parse();
-    eprintln!(
-        "fta {}: no commands yet (the client arrives in M1)",
-        env!("CARGO_PKG_VERSION")
-    );
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Manage the local ftad server.
+    #[command(subcommand)]
+    Server(server::ServerCmd),
+}
+
+/// Resolved locations for the selected instance.
+#[derive(Clone, Debug)]
+pub struct Target {
+    /// Instance name.
+    pub instance: String,
+    /// Data directory.
+    pub data_dir: PathBuf,
+    /// Client socket.
+    pub socket: PathBuf,
+    /// Whether `--data-dir` / `--socket` were given explicitly (passed through to `ftad`).
+    pub explicit: (bool, bool),
+    /// JSON output.
+    pub json: bool,
+}
+
+/// Exit code when the server is not running (as `systemctl status`).
+pub const EXIT_NOT_RUNNING: u8 = 3;
+
+fn resolve(cli: &Cli) -> anyhow::Result<Target> {
+    use anyhow::Context;
+    let instance = cli
+        .instance
+        .clone()
+        .unwrap_or_else(|| fta_rpc::paths::DEFAULT_INSTANCE.to_owned());
+    if !fta_rpc::paths::valid_instance(&instance) {
+        anyhow::bail!(
+            "invalid instance name {instance:?}: use 1-32 characters from a-z, 0-9, '-' and '_'"
+        );
+    }
+    let data_dir = match &cli.data_dir {
+        Some(d) => d.clone(),
+        None => fta_rpc::paths::data_dir(&instance)
+            .context("cannot determine a data directory: set --data-dir, FTA_DATA_DIR or HOME")?,
+    };
+    let socket = cli
+        .socket
+        .clone()
+        .unwrap_or_else(|| fta_rpc::paths::socket_path(&instance, &data_dir));
+    Ok(Target {
+        instance,
+        data_dir,
+        socket,
+        explicit: (cli.data_dir.is_some(), cli.socket.is_some()),
+        json: cli.json,
+    })
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = async {
+        let target = resolve(&cli)?;
+        match cli.command {
+            Command::Server(cmd) => server::run(cmd, &target).await,
+        }
+    }
+    .await;
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
 }

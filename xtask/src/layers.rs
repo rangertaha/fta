@@ -6,8 +6,9 @@
 //!    `app` or `tool` crates (`test` crates are dev-dependencies only).
 //! 3. **License boundary (ADR-0002)**: an MIT crate never depends on an AGPL crate.
 //! 4. `base`, `domain` and `interface` crates don't depend on async runtimes, network, storage or
-//!    query-engine crates: domain logic is sans-IO (`docs/design/07-modules.md` §8.3).
-//! 5. `fta-agent` depends only on `fta-core`, `fta-proto` and `fta-ta`.
+//!    query-engine crates: domain logic is sans-IO (`docs/design/07-modules.md` §8.3). I/O lives in
+//!    `adapter` crates (layer order: base < domain < interface < adapter < test < app).
+//! 5. `fta-agent` depends only on `fta-core`, `fta-proto`, `fta-ta` and `fta-rpc`.
 //! 6. `fta-cli` never depends on `fta-server`.
 
 use crate::metadata::{DepKind, Layer, Workspace};
@@ -37,7 +38,7 @@ const FORBIDDEN_IN_PURE: [&str; 17] = [
     "sqlx",
 ];
 
-const AGENT_ALLOWED: [&str; 3] = ["fta-core", "fta-proto", "fta-ta"];
+const AGENT_ALLOWED: [&str; 4] = ["fta-core", "fta-proto", "fta-ta", "fta-rpc"];
 
 pub fn run() -> Result<ExitCode> {
     let ws = Workspace::load()?;
@@ -208,10 +209,20 @@ mod tests {
                 &[("fta-core", DepKind::Normal)],
             ),
             krate(
+                "fta-rpc",
+                "adapter",
+                "MIT",
+                &[("fta-core", DepKind::Normal), ("tokio", DepKind::Normal)],
+            ),
+            krate(
                 "fta-server",
                 "app",
                 AGPL,
-                &[("fta-engine", DepKind::Normal), ("tokio", DepKind::Normal)],
+                &[
+                    ("fta-engine", DepKind::Normal),
+                    ("fta-rpc", DepKind::Normal),
+                    ("tokio", DepKind::Normal),
+                ],
             ),
         ]);
         assert!(check(&w).is_empty(), "{:?}", check(&w));
@@ -234,7 +245,13 @@ mod tests {
             ),
             krate("fta-testkit", "test", "MIT", &[]),
             krate("fta-agent", "app", "MIT", &[("fta-spi", DepKind::Normal)]),
-            krate("fta-spi", "interface", "MIT", &[]),
+            krate(
+                "fta-spi",
+                "interface",
+                "MIT",
+                &[("fta-rpc", DepKind::Normal)],
+            ),
+            krate("fta-rpc", "adapter", "MIT", &[]),
             krate("fta-cli", "app", AGPL, &[("fta-server", DepKind::Normal)]),
             krate("fta-server", "app", AGPL, &[]),
             krate("fta-bad", "nonsense", "GPL-2.0", &[]),
@@ -250,5 +267,9 @@ mod tests {
         assert!(v.contains("fta-agent -> fta-spi"), "{v}");
         assert!(v.contains("fta-cli -> fta-server"), "{v}");
         assert!(v.contains("fta-bad: missing or invalid"), "{v}");
+        assert!(
+            v.contains("fta-spi (interface) -> fta-rpc (adapter)"),
+            "{v}"
+        );
     }
 }
