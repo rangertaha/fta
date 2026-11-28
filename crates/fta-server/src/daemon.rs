@@ -246,6 +246,10 @@ where
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| config.data_dir.clone()),
+            sandbox: crate::sandbox::Sandbox::probe(
+                config.sandbox,
+                crate::sandbox::Limits::default(),
+            ),
         },
     };
     drop(vault);

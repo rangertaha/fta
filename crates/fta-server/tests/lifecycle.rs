@@ -25,6 +25,7 @@ fn config(root: &Path, data: &str) -> Config {
         },
         listen: None,
         metrics: None,
+        sandbox: fta_server::sandbox::Policy::BestEffort,
     }
 }
 

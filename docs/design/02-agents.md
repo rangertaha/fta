@@ -39,6 +39,12 @@
   - GPU device nodes via `DeviceAllow=` for train jobs only.
   
   Fallback without systemd: direct spawn with cgroups v2 plus namespaces (via `nix`), with the same limits.
+- **Sandbox as implemented (M2b-1)**: agents are spawned directly into a **new user + network namespace**. They have no network at all, not even the host's `127.0.0.1`; the host socket still works because path-bound Unix sockets aren't tied to a network namespace. They also get:
+  - `PR_SET_NO_NEW_PRIVS`;
+  - rlimits (`RLIMIT_NOFILE` 1024, `RLIMIT_FSIZE` 1 GiB, no core dumps);
+  - their own session, a cleared environment and a private working directory.
+  
+  `ftad` probes for the sandbox at startup: `FTA_SANDBOX=required` refuses runs if it's unavailable, and otherwise runs record `sandboxed: false`. Memory and CPU limits (cgroups v2 via systemd) come with the supervisor (M2b-2), and seccomp in M7.
 - **Lifecycle**: `Pending → Starting → Handshake → Warmup → Running → Draining → Stopped`, plus `Failed`, `Halted`, `Disconnected`. A missed heartbeat trips the **dead-man switch**, and **cancel-on-disconnect** runs per policy.
 - **Upgrades with no gap**: `fta agent upgrade <a> --to 1.3.0 [--shadow 2d]`.
   - **Shadow** (optional): the new version runs next to the old one with the same feeds and state, but its intents are **recorded, not executed**. `fta agent compare` shows intent and PnL divergence.

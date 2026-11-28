@@ -125,6 +125,8 @@ pub struct RunApi<K: KvStore, C: Clock> {
     pub(crate) data_dir: PathBuf,
     /// Directory of the client socket (private, 0700): preferred home of agent host sockets.
     pub(crate) socket_dir: PathBuf,
+    /// The agent sandbox (probed at startup).
+    pub(crate) sandbox: crate::sandbox::Sandbox,
 }
 
 impl<K: KvStore, C: Clock> Clone for RunApi<K, C> {
@@ -134,6 +136,7 @@ impl<K: KvStore, C: Clock> Clone for RunApi<K, C> {
             kv: self.kv.clone(),
             data_dir: self.data_dir.clone(),
             socket_dir: self.socket_dir.clone(),
+            sandbox: self.sandbox.clone(),
         }
     }
 }
@@ -202,6 +205,8 @@ struct StoredRun {
     started_at_ns: i64,
     duration_ns: i64,
     principal: String,
+    #[serde(default)]
+    sandboxed: bool,
 }
 
 impl StoredRun {
@@ -219,6 +224,7 @@ impl StoredRun {
             started_at_ns: self.started_at_ns,
             duration_ns: self.duration_ns,
             principal: self.principal.clone(),
+            sandboxed: self.sandboxed,
         }
     }
 }
@@ -442,13 +448,19 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
 
         let log = std::fs::File::create(run_dir.join("agent.log"))
             .map_err(|e| Status::internal(e.to_string()))?;
-        let mut child = tokio::process::Command::new(&agent_path)
+        let mut command = tokio::process::Command::new(&agent_path);
+        let sandboxed = self
+            .sandbox
+            .apply(&mut command)
+            .map_err(Status::failed_precondition)?;
+        let mut child = command
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("FTA_HOST_SOCKET", &socket)
             .env("FTA_HOST_TOKEN", &token)
             .env("FTA_MODE", "backtest")
             .env("RUST_BACKTRACE", "1")
+            .current_dir(&run_dir)
             .stdin(std::process::Stdio::null())
             .stdout(
                 log.try_clone()
@@ -503,6 +515,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
             started_at_ns: started.raw(),
             duration_ns: self.id.now().raw() - started.raw(),
             principal: principal.to_owned(),
+            sandboxed,
         })
     }
 }

@@ -28,8 +28,9 @@ build: ## Build the workspace (debug)
 release: ## Build the workspace (release)
 	$(CARGO) build --workspace --release
 
-test: ## Run all tests
-	$(CARGO) test --workspace
+test: ## Build all binaries, then run all tests (end-to-end tests need the binaries)
+	$(CARGO) build --workspace --bins
+	FTA_E2E_REQUIRED=1 $(CARGO) test --workspace
 
 fmt: ## Format all code
 	$(CARGO) fmt --all

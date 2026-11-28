@@ -8,6 +8,17 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// Skips an end-to-end test whose binaries aren't built, or fails it when `FTA_E2E_REQUIRED` is
+/// set (CI builds every binary first, so a skip there would hide a broken test).
+fn skip(what: &str) {
+    if std::env::var_os("FTA_E2E_REQUIRED").is_some() {
+        panic!(
+            "{what} not built, but FTA_E2E_REQUIRED is set: run `cargo build --workspace --bins` first"
+        );
+    }
+    eprintln!("skipped: {what} not built (run `cargo build --workspace --bins`)");
+}
+
 fn ftad_path() -> Option<PathBuf> {
     let fta = PathBuf::from(env!("CARGO_BIN_EXE_fta"));
     let ftad = fta.parent()?.join("ftad");
@@ -33,7 +44,7 @@ fn stdout(o: &Output) -> String {
 #[test]
 fn start_status_stop() {
     let Some(ftad) = ftad_path() else {
-        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        skip("ftad");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -100,7 +111,7 @@ fn fta_as(tmp: &Path, ftad: &Path, token: &str, args: &[&str]) -> Output {
 #[test]
 fn principals_tokens_and_audit() {
     let Some(ftad) = ftad_path() else {
-        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        skip("ftad");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -197,7 +208,7 @@ fn fta_stdin(tmp: &Path, ftad: &Path, input: &str, args: &[&str]) -> Output {
 #[test]
 fn vault_survives_restart_sealed() {
     let Some(ftad) = ftad_path() else {
-        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        skip("ftad");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -370,7 +381,7 @@ fn current_code(secret_b32: &str) -> String {
 #[test]
 fn two_factor_step_up() {
     let Some(ftad) = ftad_path() else {
-        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        skip("ftad");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -464,7 +475,7 @@ fn two_factor_step_up() {
 #[test]
 fn remote_profile_over_mtls() {
     let Some(ftad) = ftad_path() else {
-        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        skip("ftad");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -608,7 +619,7 @@ fn remote_profile_over_mtls() {
 #[test]
 fn mcp_server_for_ai_agents() {
     let Some(ftad) = ftad_path() else {
-        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        skip("ftad");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -753,7 +764,7 @@ fn ref_trend_path() -> Option<PathBuf> {
 #[test]
 fn backtest_inner_loop() {
     let (Some(ftad), Some(agent)) = (ftad_path(), ref_trend_path()) else {
-        eprintln!("skipped: ftad/ref-trend not built (run `cargo test --workspace`)");
+        skip("ftad or ref-trend");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -859,5 +870,58 @@ fn backtest_inner_loop() {
     assert_eq!(reply["result"]["structuredContent"]["principal"], "dev-bot");
     assert_eq!(reply["result"]["structuredContent"]["params"]["fast"], 12);
 
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}
+
+#[test]
+fn agents_run_without_network() {
+    let fta_bin = PathBuf::from(env!("CARGO_BIN_EXE_fta"));
+    let probe = fta_bin.parent().unwrap().join("sandbox-probe");
+    let Some(ftad) = ftad_path().filter(|_| probe.is_file()) else {
+        skip("ftad or sandbox-probe");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    // A service on the host's loopback that the agent must NOT be able to reach.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    // Sanity: it is reachable from outside the sandbox.
+    assert!(std::net::TcpStream::connect(listener.local_addr().unwrap()).is_ok());
+
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+    let out = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "test",
+            probe.to_str().unwrap(),
+            "--dataset",
+            "synthetic:bars=5",
+            "-p",
+            &format!("port={port}"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    let run_id = report["run_id"].as_str().unwrap();
+    let log = std::fs::read_to_string(tmp.path().join("data/runs").join(run_id).join("agent.log"))
+        .unwrap();
+    if report["sandboxed"] == true {
+        assert!(
+            log.contains("probe local=blocked external=blocked"),
+            "agent escaped the sandbox: {log}"
+        );
+    } else {
+        eprintln!("note: sandbox unavailable on this host; run reported sandboxed=false");
+    }
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }

@@ -1,0 +1,19 @@
+[package]
+name = "sandbox-probe"
+description = "Test agent: reports whether it can reach the network from inside the agent sandbox."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+publish = false
+
+[package.metadata.fta]
+layer = "app"
+
+[dependencies]
+anyhow.workspace = true
+fta-agent.workspace = true
+
+[lints]
+workspace = true

@@ -55,6 +55,8 @@ message RunReport {
   int64 started_at_ns = 10;
   int64 duration_ns = 11;
   string principal = 12;
+  // Whether the agent ran inside the sandbox (no network, no new privileges, limits).
+  bool sandboxed = 13;
 }
 
 message ListRunsRequest {

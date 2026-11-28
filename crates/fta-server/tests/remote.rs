@@ -31,6 +31,7 @@ fn config(root: &Path, listen: Option<&str>) -> Config {
         },
         listen: listen.map(str::to_owned),
         metrics: None,
+        sandbox: fta_server::sandbox::Policy::BestEffort,
     }
 }
 
