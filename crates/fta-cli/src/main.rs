@@ -6,6 +6,7 @@
 //! A thin client of `ftad`: it never touches storage or brokers itself (`cargo xtask layers`
 //! rule 6).
 
+mod auth;
 mod format;
 mod identity;
 mod rpc;
@@ -56,6 +57,9 @@ enum Command {
     /// Store and read secrets (broker and provider keys, tokens).
     #[command(subcommand)]
     Secret(vault::SecretCmd),
+    /// Second factor (2FA) for human-only operations.
+    #[command(subcommand)]
+    Auth(auth::AuthCmd),
 }
 
 /// Resolved locations for the selected instance.
@@ -117,6 +121,7 @@ async fn main() -> ExitCode {
             Command::Audit(cmd) => identity::audit(cmd, &target).await,
             Command::Vault(cmd) => vault::vault(cmd, &target).await,
             Command::Secret(cmd) => vault::secret(cmd, &target).await,
+            Command::Auth(cmd) => auth::run(cmd, &target).await,
         }
     }
     .await;

@@ -23,7 +23,7 @@ use fta_spi::ports::{Clock, KvStore};
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::Mutex;
 use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Status};
@@ -67,6 +67,31 @@ pub struct Identity<K: KvStore, C: Clock> {
     owner: String,
     data_dir_uid: u32,
     chain: Mutex<AuditChain>,
+    /// Weak: the vault (which implements `StepUp`) holds this `Identity`; a strong reference
+    /// here would be a cycle that keeps both, and the state store, alive forever.
+    step_up: OnceLock<Weak<dyn StepUp>>,
+}
+
+pub use fta_rpc::auth::OTP_HEADER;
+
+/// Second-factor verification for human-only operations (implemented by the vault, which holds
+/// the TOTP secrets).
+#[tonic::async_trait]
+pub trait StepUp: Send + Sync {
+    /// `true` if `principal` has enrolled a second factor.
+    async fn enrolled(&self, principal: &str) -> Result<bool, Status>;
+    /// Checks a one-time code for `principal`; `Ok` if the principal hasn't enrolled.
+    async fn check(&self, principal: &str, code: Option<&str>) -> Result<(), Status>;
+}
+
+/// The one-time code sent with a request, if any.
+pub fn otp_code<T>(req: &Request<T>) -> Option<&str> {
+    req.metadata()
+        .get(OTP_HEADER)?
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
 }
 
 /// A principal name derived from the OS user name, or `owner` if it isn't valid.
@@ -138,6 +163,7 @@ impl<K: KvStore, C: Clock> Identity<K, C> {
             owner,
             data_dir_uid,
             chain: Mutex::new(head),
+            step_up: OnceLock::new(),
         };
         id.record(&id.owner.clone(), "server.start", Outcome::Allowed, "")
             .await
@@ -244,7 +270,28 @@ impl<K: KvStore, C: Clock> Identity<K, C> {
                 .await?;
             return Err(Status::permission_denied(denied.to_string()));
         }
+        if op.needs_step_up()
+            && let Some(step_up) = self.step_up.get().and_then(Weak::upgrade)
+            && let Err(status) = step_up.check(&p.name, otp_code(req)).await
+        {
+            self.record(&p.name, op.name(), Outcome::Denied, status.message())
+                .await?;
+            return Err(status);
+        }
         Ok((p, by))
+    }
+
+    /// Installs the second-factor checker (once, at startup).
+    pub fn set_step_up(&self, step_up: &Arc<dyn StepUp>) {
+        let _ = self.step_up.set(Arc::downgrade(step_up));
+    }
+
+    /// `true` if `principal` has enrolled a second factor.
+    pub async fn totp_enrolled(&self, principal: &str) -> Result<bool, Status> {
+        match self.step_up.get().and_then(Weak::upgrade) {
+            Some(s) => s.enrolled(principal).await,
+            None => Ok(false),
+        }
     }
 
     /// All principals, sorted by name.

@@ -8,23 +8,31 @@
 //!   human-only. Calls are audited with paths and versions, **never values**.
 
 use crate::identity::Identity;
+use crate::identity::{StepUp, otp_code};
 use fta_core::Secret;
 use fta_engine::audit::Outcome;
 use fta_engine::auth::Op;
+use fta_engine::totp;
 use fta_engine::vault::{
     self, KEY_LEN, Kdf, Key, NONCE_LEN, SealConfig, SecretRecord, VaultMeta, VersionRandomness,
     shamir,
 };
 use fta_rpc::api::v1 as pb;
+use fta_rpc::api::v1::auth_service_server::AuthService;
 use fta_rpc::api::v1::secret_service_server::SecretService;
 use fta_rpc::api::v1::vault_service_server::VaultService;
 use fta_spi::ports::{Clock, KvStore};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
 const META: &[u8] = b"vault/meta";
 const SECRET: &str = "vault/secret/";
+/// Enrollment markers (plaintext, so enrollment is known while sealed).
+const TOTP_MARK: &str = "vault/totp/";
+/// Reserved secret paths for internal secrets (TOTP seeds). Not reachable via `SecretService`.
+const RESERVED: &str = "fta/";
 /// Largest secret value accepted (64 KiB).
 pub const MAX_VALUE: usize = 64 * 1024;
 
@@ -52,6 +60,8 @@ pub struct Vault<K: KvStore, C: Clock> {
     kv: Arc<K>,
     kek: Mutex<Option<Key>>,
     pending: Mutex<Vec<shamir::Share>>,
+    pending_totp: Mutex<HashMap<String, Secret<Vec<u8>>>>,
+    last_step: Mutex<HashMap<String, i64>>,
     kdf: Kdf,
 }
 
@@ -63,6 +73,8 @@ impl<K: KvStore, C: Clock> Vault<K, C> {
             kv,
             kek: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
+            pending_totp: Mutex::new(HashMap::new()),
+            last_step: Mutex::new(HashMap::new()),
             kdf,
         }
     }
@@ -132,6 +144,11 @@ impl<K: KvStore, C: Clock> Vault<K, C> {
     }
 
     fn check_path(path: &str) -> Result<(), Status> {
+        if path.starts_with(RESERVED) {
+            return Err(Status::invalid_argument(format!(
+                "paths under {RESERVED} are reserved for fta's internal secrets"
+            )));
+        }
         if vault::valid_path(path) {
             Ok(())
         } else {
@@ -139,6 +156,79 @@ impl<K: KvStore, C: Clock> Vault<K, C> {
                 "invalid secret path {path:?}: 1-8 '/'-separated segments of a-z 0-9 . _ -"
             )))
         }
+    }
+
+    /// Writes a new version of an internal secret (no reserved-path check).
+    async fn store_internal(&self, path: &str, value: &[u8], by: &str) -> Result<(), Status> {
+        let kek = self.unsealed_kek().await?;
+        let mut record = self.record_of(path).await?.unwrap_or(SecretRecord {
+            path: path.to_owned(),
+            versions: Vec::new(),
+        });
+        let version = record.versions.last().map_or(1, |v| v.version + 1);
+        let rnd = VersionRandomness {
+            dek: Secret::new(random::<KEY_LEN>()?),
+            dek_nonce: random::<NONCE_LEN>()?,
+            value_nonce: random::<NONCE_LEN>()?,
+        };
+        record.versions.push(vault::encrypt_version(
+            &kek,
+            path,
+            version,
+            value,
+            &rnd,
+            self.id.now(),
+            by,
+        ));
+        self.kv
+            .put(
+                format!("{SECRET}{path}").as_bytes(),
+                &serde_json::to_vec(&record).map_err(store_err)?,
+            )
+            .await
+            .map_err(store_err)
+    }
+
+    /// Reads the current version of an internal secret.
+    async fn load_internal(&self, path: &str) -> Result<Option<Secret<Vec<u8>>>, Status> {
+        let kek = self.unsealed_kek().await?;
+        let Some(record) = self.record_of(path).await? else {
+            return Ok(None);
+        };
+        let Some(v) = record.versions.last() else {
+            return Ok(None);
+        };
+        vault::decrypt_version(&kek, path, v)
+            .map(Some)
+            .map_err(|_| Status::data_loss("internal secret failed integrity check"))
+    }
+
+    /// `true` if `shares` (at least the threshold) or `passphrase` reconstruct this vault's key.
+    async fn proves_unseal_credentials(
+        &self,
+        shares: &[String],
+        passphrase: &str,
+    ) -> Result<bool, Status> {
+        let meta = self
+            .meta()
+            .await?
+            .ok_or_else(|| Status::failed_precondition("the vault is not initialized"))?;
+        Ok(match &meta.seal {
+            SealConfig::Passphrase { .. } => {
+                !passphrase.is_empty() && meta.unseal_with_passphrase(passphrase.as_bytes()).is_ok()
+            }
+            SealConfig::Shamir { threshold, .. } => {
+                let decoded: Result<Vec<shamir::Share>, _> =
+                    shares.iter().map(|s| shamir::Share::decode(s)).collect();
+                match decoded {
+                    Ok(d) if d.len() >= usize::from(*threshold) => shamir::combine(&d)
+                        .ok()
+                        .and_then(|k| <[u8; KEY_LEN]>::try_from(k.as_slice()).ok())
+                        .is_some_and(|k| meta.accepts(&Secret::new(k))),
+                    _ => false,
+                }
+            }
+        })
     }
 }
 
@@ -482,6 +572,9 @@ impl<K: KvStore + 'static, C: Clock + 'static> SecretService for VaultApi<K, C> 
         let mut secrets = Vec::with_capacity(rows.len());
         for (_, v) in rows {
             let rec: SecretRecord = serde_json::from_slice(&v).map_err(store_err)?;
+            if rec.path.starts_with(RESERVED) {
+                continue;
+            }
             if let Some(last) = rec.versions.last() {
                 secrets.push(pb::SecretInfo {
                     path: rec.path.clone(),
@@ -548,5 +641,165 @@ impl<K: KvStore + 'static, C: Clock + 'static> SecretService for VaultApi<K, C> 
         Ok(Response::new(pb::RemoveSecretResponse {
             versions_destroyed: n,
         }))
+    }
+}
+
+fn totp_path(principal: &str) -> String {
+    format!("{RESERVED}totp/{principal}")
+}
+
+#[tonic::async_trait]
+impl<K: KvStore + 'static, C: Clock + 'static> StepUp for Vault<K, C> {
+    async fn enrolled(&self, principal: &str) -> Result<bool, Status> {
+        Ok(self
+            .kv
+            .get(format!("{TOTP_MARK}{principal}").as_bytes())
+            .await
+            .map_err(store_err)?
+            .is_some())
+    }
+
+    async fn check(&self, principal: &str, code: Option<&str>) -> Result<(), Status> {
+        if !self.enrolled(principal).await? {
+            return Ok(());
+        }
+        if self.kek.lock().await.is_none() {
+            return Err(Status::failed_precondition(
+                "the vault is sealed, so your second factor can't be checked: run `fta vault unseal` first",
+            ));
+        }
+        let code = code.ok_or_else(|| {
+            Status::unauthenticated(
+                "second factor required: send a current code from your authenticator app",
+            )
+        })?;
+        let secret = self
+            .load_internal(&totp_path(principal))
+            .await?
+            .ok_or_else(|| Status::data_loss("second factor enrolled but its secret is missing"))?;
+        let mut last = self.last_step.lock().await;
+        match totp::verify(
+            secret.expose(),
+            self.id.now(),
+            code,
+            last.get(principal).copied(),
+        ) {
+            Ok(step) => {
+                last.insert(principal.to_owned(), step);
+                Ok(())
+            }
+            Err(e) => Err(Status::unauthenticated(format!(
+                "second factor rejected: {e}"
+            ))),
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl<K: KvStore + 'static, C: Clock + 'static> AuthService for VaultApi<K, C> {
+    async fn totp_enroll(
+        &self,
+        req: Request<pb::TotpEnrollRequest>,
+    ) -> Result<Response<pb::TotpEnrollResponse>, Status> {
+        let (p, _) = self.id.authorize(&req, Op::TotpEnroll).await?;
+        let result = async {
+            self.unsealed_kek().await?;
+            if self.enrolled(&p.name).await? {
+                // Replacing a factor: prove possession of the current one.
+                self.check(&p.name, otp_code(&req)).await?;
+            } else {
+                // First enrollment: prove possession of the vault's unseal credentials, which a
+                // same-user process (e.g. an AI agent) doesn't have.
+                let r = req.get_ref();
+                if !self.proves_unseal_credentials(&r.shares, &r.passphrase).await? {
+                    return Err(Status::permission_denied(
+                        "first enrollment requires the vault's unseal credentials (threshold shares or the passphrase)",
+                    ));
+                }
+            }
+            let secret = Secret::new(random_vec(20)?);
+            let resp = pb::TotpEnrollResponse {
+                secret_base32: totp::base32(secret.expose()),
+                otpauth_uri: totp::otpauth_uri("fta", &p.name, secret.expose()),
+            };
+            self.pending_totp.lock().await.insert(p.name.clone(), secret);
+            Ok(resp)
+        }
+        .await;
+        match result {
+            Ok(r) => {
+                self.record(
+                    &p.name,
+                    Op::TotpEnroll,
+                    Outcome::Allowed,
+                    "enrollment started",
+                )
+                .await?;
+                Ok(Response::new(r))
+            }
+            Err(s) => {
+                self.record(&p.name, Op::TotpEnroll, Outcome::Failed, s.message())
+                    .await?;
+                Err(s)
+            }
+        }
+    }
+
+    async fn totp_confirm(
+        &self,
+        req: Request<pb::TotpConfirmRequest>,
+    ) -> Result<Response<pb::TotpConfirmResponse>, Status> {
+        let (p, _) = self.id.authorize(&req, Op::TotpEnroll).await?;
+        let code = req.into_inner().code;
+        let result = async {
+            let pending = self
+                .pending_totp
+                .lock()
+                .await
+                .remove(&p.name)
+                .ok_or_else(|| {
+                    Status::failed_precondition(
+                        "no enrollment in progress: run `fta auth totp enroll`",
+                    )
+                })?;
+            let step = match totp::verify(pending.expose(), self.id.now(), &code, None) {
+                Ok(s) => s,
+                Err(e) => {
+                    // Keep the pending secret so the user can try another code.
+                    self.pending_totp
+                        .lock()
+                        .await
+                        .insert(p.name.clone(), pending);
+                    return Err(Status::invalid_argument(format!("code rejected: {e}")));
+                }
+            };
+            self.store_internal(&totp_path(&p.name), pending.expose(), &p.name)
+                .await?;
+            self.kv
+                .put(format!("{TOTP_MARK}{}", p.name).as_bytes(), b"1")
+                .await
+                .map_err(store_err)?;
+            self.last_step.lock().await.insert(p.name.clone(), step);
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.record(
+                    &p.name,
+                    Op::TotpEnroll,
+                    Outcome::Allowed,
+                    "second factor active",
+                )
+                .await?;
+                tracing::info!(principal = %p.name, "second factor enrolled");
+                Ok(Response::new(pb::TotpConfirmResponse {}))
+            }
+            Err(s) => {
+                self.record(&p.name, Op::TotpEnroll, Outcome::Failed, s.message())
+                    .await?;
+                Err(s)
+            }
+        }
     }
 }

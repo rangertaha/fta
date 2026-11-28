@@ -25,6 +25,8 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+fta-core.workspace = true
+fta-engine.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
