@@ -45,3 +45,41 @@ pub fn status_err(s: Status) -> anyhow::Error {
     };
     anyhow!("{what}: {}", s.message())
 }
+
+/// `true` if the server asks for a second factor.
+pub fn needs_step_up(s: &Status) -> bool {
+    s.code() == fta_rpc::tonic::Code::Unauthenticated
+        && s.message().contains("second factor required")
+}
+
+/// Gets a one-time code (from `FTA_OTP`, or a hidden prompt) and attaches it to `bearer`.
+pub fn provide_otp(bearer: &Bearer) -> Result<()> {
+    use std::io::IsTerminal;
+    let code = match std::env::var("FTA_OTP")
+        .ok()
+        .filter(|c| !c.trim().is_empty())
+    {
+        Some(c) => c,
+        None if std::io::stdin().is_terminal() => rpassword::prompt_password("2FA code: ")?,
+        None => {
+            anyhow::bail!("this operation needs a 2FA code: set FTA_OTP or run it in a terminal")
+        }
+    };
+    bearer
+        .set_otp(&code)
+        .map_err(|s| anyhow!("{}", s.message()))
+}
+
+/// Runs a human-only call; if the server asks for a second factor, gets a code and retries once.
+#[macro_export]
+macro_rules! step_up {
+    ($bearer:expr, $call:expr) => {{
+        match $call.await {
+            Err(s) if $crate::rpc::needs_step_up(&s) => {
+                $crate::rpc::provide_otp(&$bearer)?;
+                $call.await
+            }
+            other => other,
+        }
+    }};
+}

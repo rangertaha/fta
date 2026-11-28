@@ -14,7 +14,17 @@
   - disabled principals are denied everything.
 - **Audit**: `fta_engine::audit` is a **hash chain**. Every call, allowed, denied or failed, is appended. `fta audit verify` checks the chain, and **ftad refuses to start on a broken log**.
 - **Storage**: SurrealDB 4.x embedded (SurrealKV) under `<data>/state`, through the `KvStore` port.
-- **Known limit until M1c/M1d**: a process running as the same OS user can omit the token and act as the owner. Human-only operations get interactive step-up authentication (TOTP or hardware key) with the vault work.
+- **Second factor (M1c2)**: once a human enrolls TOTP (`fta auth totp enroll`, RFC 6238, any authenticator app), **every human-only operation needs a current code**, sent in the `x-fta-otp` header. The CLI prompts for it, or reads `FTA_OTP` in scripts.
+  - Codes can't be replayed.
+  - The TOTP seed is stored **inside the vault** (reserved path `fta/totp/<name>`, unreachable through the secret API), so a same-user process reading the data files can't derive codes.
+  - While the vault is sealed, human-only operations wait for the unseal.
+  - `vault unseal` needs no code, because it already requires shares or the passphrase.
+  - **First enrollment requires the vault's unseal credentials** (threshold shares or the passphrase), so a same-user AI process can't enroll its own authenticator as the owner. Re-enrolling requires a current code.
+- **Remaining limit**:
+  - before the owner enrolls 2FA, a same-user process can act as the owner;
+  - a same-user process could read `ftad`'s memory where ptrace is permitted.
+  
+  Mitigations: enroll right after `fta vault init`, and run `ftad` as a dedicated OS user (systemd units, M4c/M7).
 
 ### 6.6.1 The vault as implemented (M1c, single node)
 - **Crypto** (`fta_engine::vault`, pure):

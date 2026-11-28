@@ -46,7 +46,35 @@ message WhoAmIResponse {
   Principal principal = 1;
   // How the caller was identified: "local-owner" (socket peer) or "token".
   string authenticated_by = 2;
+  // Whether the caller has enrolled a second factor (TOTP).
+  bool totp_enrolled = 3;
 }
+
+// Second factor (TOTP) for human-only operations. Codes are sent in the `x-fta-otp` header.
+service AuthService {
+  // Starts enrollment and returns a new TOTP secret (shown once). The first enrollment requires
+  // the vault's unseal credentials; replacing an enrolled factor requires a current code.
+  rpc TotpEnroll(TotpEnrollRequest) returns (TotpEnrollResponse);
+  // Activates the pending enrollment with a code from the authenticator app.
+  rpc TotpConfirm(TotpConfirmRequest) returns (TotpConfirmResponse);
+}
+
+message TotpEnrollRequest {
+  // Proof for a first enrollment: threshold Shamir shares, or the vault passphrase.
+  repeated string shares = 1;
+  string passphrase = 2;
+}
+
+message TotpEnrollResponse {
+  string secret_base32 = 1;
+  string otpauth_uri = 2;
+}
+
+message TotpConfirmRequest {
+  string code = 1;
+}
+
+message TotpConfirmResponse {}
 
 message ListPrincipalsRequest {}
 

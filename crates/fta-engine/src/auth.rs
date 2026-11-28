@@ -122,13 +122,15 @@ pub enum Op {
     SecretPut,
     /// Destroy a secret and all its versions.
     SecretRemove,
+    /// Enroll (or replace) one's own second factor (TOTP).
+    TotpEnroll,
 }
 
 const ANY: &[Role] = &Role::ALL;
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::WhoAmI,
         Self::ServerStatus,
         Self::ServerShutdown,
@@ -146,6 +148,7 @@ impl Op {
         Self::SecretGet,
         Self::SecretPut,
         Self::SecretRemove,
+        Self::TotpEnroll,
     ];
 
     /// Stable name used in the audit log, e.g. `principal.add`.
@@ -168,13 +171,14 @@ impl Op {
             Self::SecretGet => "secret.get",
             Self::SecretPut => "secret.put",
             Self::SecretRemove => "secret.remove",
+            Self::TotpEnroll => "auth.totp_enroll",
         }
     }
 
     /// Roles allowed to perform the operation (`admin` is always allowed too).
     pub const fn allowed_roles(self) -> &'static [Role] {
         match self {
-            Self::WhoAmI | Self::ServerStatus | Self::VaultStatus => ANY,
+            Self::WhoAmI | Self::ServerStatus | Self::VaultStatus | Self::TotpEnroll => ANY,
             Self::ServerShutdown => &[Role::Operator],
             Self::PrincipalList | Self::PrincipalAdd | Self::PrincipalRemove => &[],
             Self::AuditList | Self::AuditVerify => &[Role::Operator],
@@ -183,6 +187,13 @@ impl Op {
             }
             Self::VaultInit | Self::SecretGet | Self::SecretPut | Self::SecretRemove => &[],
         }
+    }
+
+    /// Human-only operations that need a second factor once the caller has enrolled one. The
+    /// exceptions prove possession another way: unsealing needs shares or the passphrase, and
+    /// enrollment verifies its own proof.
+    pub const fn needs_step_up(self) -> bool {
+        self.human_only() && !matches!(self, Self::VaultUnseal | Self::TotpEnroll)
     }
 
     /// Human-only operations are never performed by AI principals (invariant 9).
@@ -196,6 +207,7 @@ impl Op {
                 | Self::SecretGet
                 | Self::SecretPut
                 | Self::SecretRemove
+                | Self::TotpEnroll
         )
     }
 }

@@ -136,7 +136,7 @@ fn status_json(s: &pb::VaultStatusResponse) -> serde_json::Value {
 /// `fta vault …`.
 pub async fn vault(cmd: VaultCmd, t: &Target) -> Result<ExitCode> {
     let (ch, b) = rpc::connect(t).await?;
-    let mut c = VaultServiceClient::with_interceptor(ch, b);
+    let mut c = VaultServiceClient::with_interceptor(ch, b.clone());
     let st = match cmd {
         VaultCmd::Status => c
             .status(pb::VaultStatusRequest {})
@@ -273,7 +273,7 @@ pub async fn vault(cmd: VaultCmd, t: &Target) -> Result<ExitCode> {
 /// `fta secret …`.
 pub async fn secret(cmd: SecretCmd, t: &Target) -> Result<ExitCode> {
     let (ch, b) = rpc::connect(t).await?;
-    let mut c = SecretServiceClient::with_interceptor(ch, b);
+    let mut c = SecretServiceClient::with_interceptor(ch, b.clone());
     match cmd {
         SecretCmd::Put { path, stdin, file } => {
             let value = if let Some(f) = file {
@@ -286,12 +286,11 @@ pub async fn secret(cmd: SecretCmd, t: &Target) -> Result<ExitCode> {
             } else {
                 prompt_hidden(&format!("Value for {path} (hidden): "))?.into_bytes()
             };
-            let r = c
-                .put(pb::PutSecretRequest {
-                    path: path.clone(),
-                    value,
-                })
-                .await
+            let req = pb::PutSecretRequest {
+                path: path.clone(),
+                value,
+            };
+            let r = crate::step_up!(b, c.put(req.clone()))
                 .map_err(status_err)?
                 .into_inner();
             if t.json {
@@ -301,12 +300,11 @@ pub async fn secret(cmd: SecretCmd, t: &Target) -> Result<ExitCode> {
             }
         }
         SecretCmd::Get { path, version } => {
-            let r = c
-                .get(pb::GetSecretRequest {
-                    path: path.clone(),
-                    version: version.unwrap_or(0),
-                })
-                .await
+            let req = pb::GetSecretRequest {
+                path: path.clone(),
+                version: version.unwrap_or(0),
+            };
+            let r = crate::step_up!(b, c.get(req.clone()))
                 .map_err(status_err)?
                 .into_inner();
             if t.json {
@@ -362,9 +360,8 @@ pub async fn secret(cmd: SecretCmd, t: &Target) -> Result<ExitCode> {
             }
         }
         SecretCmd::Rm { path } => {
-            let r = c
-                .remove(pb::RemoveSecretRequest { path: path.clone() })
-                .await
+            let req = pb::RemoveSecretRequest { path: path.clone() };
+            let r = crate::step_up!(b, c.remove(req.clone()))
                 .map_err(status_err)?
                 .into_inner();
             if t.json {

@@ -9,6 +9,7 @@ use crate::service::{AuditApi, PrincipalApi, ServerApi, ServerInfo};
 use crate::vault::{Vault, VaultApi};
 use anyhow::{Context, Result, bail};
 use fta_rpc::api::v1::audit_service_server::AuditServiceServer;
+use fta_rpc::api::v1::auth_service_server::AuthServiceServer;
 use fta_rpc::api::v1::principal_service_server::PrincipalServiceServer;
 use fta_rpc::api::v1::secret_service_server::SecretServiceServer;
 use fta_rpc::api::v1::server_service_server::ServerServiceServer;
@@ -118,6 +119,9 @@ where
     let started_at = clock.now();
     let id = Arc::new(Identity::open(kv.clone(), clock, &config.data_dir, &config.owner).await?);
     let vault = VaultApi(Arc::new(Vault::new(id.clone(), kv, config.vault_kdf)));
+    let step_up: Arc<dyn crate::identity::StepUp> = vault.0.clone();
+    id.set_step_up(&step_up);
+    drop(step_up);
 
     let socket_dir = config
         .socket_path
@@ -161,7 +165,8 @@ where
             .add_service(PrincipalServiceServer::new(principal_api))
             .add_service(AuditServiceServer::new(audit_api))
             .add_service(VaultServiceServer::new(vault.clone()))
-            .add_service(SecretServiceServer::new(vault))
+            .add_service(SecretServiceServer::new(vault.clone()))
+            .add_service(AuthServiceServer::new(vault))
             .serve_with_incoming_shutdown(fta_rpc::uds::incoming(listener), async move {
                 // Resolves on the first `true`; an error means every sender is gone, which also
                 // means stop.

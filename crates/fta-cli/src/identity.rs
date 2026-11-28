@@ -86,15 +86,18 @@ fn outcome_name(o: i32) -> &'static str {
     }
 }
 
-async fn principals(t: &Target) -> Result<PrincipalServiceClient<rpc::Ch>> {
+async fn principals(
+    t: &Target,
+) -> Result<(PrincipalServiceClient<rpc::Ch>, fta_rpc::auth::Bearer)> {
     let (ch, b) = rpc::connect(t).await?;
-    Ok(PrincipalServiceClient::with_interceptor(ch, b))
+    Ok((PrincipalServiceClient::with_interceptor(ch, b.clone()), b))
 }
 
 /// `fta whoami`.
 pub async fn whoami(t: &Target) -> Result<ExitCode> {
     let r = principals(t)
         .await?
+        .0
         .who_am_i(pb::WhoAmIRequest {})
         .await
         .map_err(status_err)?
@@ -103,7 +106,7 @@ pub async fn whoami(t: &Target) -> Result<ExitCode> {
     if t.json {
         println!(
             "{}",
-            json!({ "principal": principal_json(&p), "authenticated_by": r.authenticated_by })
+            json!({ "principal": principal_json(&p), "authenticated_by": r.authenticated_by, "totp_enrolled": r.totp_enrolled })
         );
     } else {
         let owner = if p.owner.is_empty() {
@@ -112,12 +115,19 @@ pub async fn whoami(t: &Target) -> Result<ExitCode> {
             format!(" · owner {}", p.owner)
         };
         println!(
-            "{} ({}) · roles {}{} · via {}",
+            "{} ({}) · roles {}{} · via {} · 2FA {}",
             p.name,
             kind_name(p.kind),
             p.roles.join(","),
             owner,
-            r.authenticated_by
+            r.authenticated_by,
+            if r.totp_enrolled {
+                "on"
+            } else if p.kind == pb::PrincipalKind::Human as i32 {
+                "off (run `fta auth totp enroll`)"
+            } else {
+                "n/a"
+            }
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -125,7 +135,7 @@ pub async fn whoami(t: &Target) -> Result<ExitCode> {
 
 /// `fta principal …`.
 pub async fn principal(cmd: PrincipalCmd, t: &Target) -> Result<ExitCode> {
-    let mut c = principals(t).await?;
+    let (mut c, bearer) = principals(t).await?;
     match cmd {
         PrincipalCmd::Ls => {
             let list = c
@@ -162,14 +172,13 @@ pub async fn principal(cmd: PrincipalCmd, t: &Target) -> Result<ExitCode> {
                 KindArg::Human => pb::PrincipalKind::Human,
                 KindArg::Ai => pb::PrincipalKind::Ai,
             };
-            let r = c
-                .add(pb::AddPrincipalRequest {
-                    name,
-                    kind: kind as i32,
-                    roles,
-                    owner: owner.unwrap_or_default(),
-                })
-                .await
+            let req = pb::AddPrincipalRequest {
+                name,
+                kind: kind as i32,
+                roles,
+                owner: owner.unwrap_or_default(),
+            };
+            let r = crate::step_up!(bearer, c.add(req.clone()))
                 .map_err(status_err)?
                 .into_inner();
             let p = r.principal.unwrap_or_default();
@@ -196,9 +205,8 @@ pub async fn principal(cmd: PrincipalCmd, t: &Target) -> Result<ExitCode> {
             }
         }
         PrincipalCmd::Rm { name } => {
-            c.remove(pb::RemovePrincipalRequest { name: name.clone() })
-                .await
-                .map_err(status_err)?;
+            let req = pb::RemovePrincipalRequest { name: name.clone() };
+            crate::step_up!(bearer, c.remove(req.clone())).map_err(status_err)?;
             if t.json {
                 println!("{}", json!({ "removed": name }));
             } else {

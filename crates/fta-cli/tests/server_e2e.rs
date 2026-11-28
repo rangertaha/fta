@@ -330,3 +330,133 @@ fn vault_survives_restart_sealed() {
 
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+fn fta_env(tmp: &Path, ftad: &Path, input: &str, envs: &[(&str, &str)], args: &[&str]) -> Output {
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fta"));
+    cmd.args(args)
+        .env("FTA_INSTANCE", "e2e")
+        .env("FTA_DATA_DIR", tmp.join("data"))
+        .env("FTA_SOCKET", tmp.join("ftad.sock"))
+        .env("FTA_FTAD_BIN", ftad)
+        .env_remove("FTA_OTP")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("running fta");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[allow(clippy::disallowed_methods)] // The test computes real TOTP codes from the wall clock.
+fn current_code(secret_b32: &str) -> String {
+    let secret = fta_engine::totp::base32_decode(secret_b32).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let step = fta_engine::totp::step(fta_core::Nanos::from_secs(now as i64).unwrap());
+    format!("{:06}", fta_engine::totp::code_at(&secret, step))
+}
+
+#[test]
+fn two_factor_step_up() {
+    let Some(ftad) = ftad_path() else {
+        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+    let init = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "vault",
+            "init",
+            "--shares",
+            "3",
+            "--threshold",
+            "2",
+        ],
+    );
+    let shares: Vec<String> = serde_json::from_str::<serde_json::Value>(stdout(&init).trim())
+        .unwrap()["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect();
+
+    let enroll = fta_env(
+        tmp.path(),
+        &ftad,
+        &format!("{}\n{}\n", shares[0], shares[1]),
+        &[],
+        &["--json", "auth", "totp", "enroll", "--stdin"],
+    );
+    assert!(
+        enroll.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enroll.stderr)
+    );
+    let secret =
+        serde_json::from_str::<serde_json::Value>(stdout(&enroll).trim()).unwrap()["secret_base32"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let confirm = fta(
+        tmp.path(),
+        &ftad,
+        &["auth", "totp", "confirm", &current_code(&secret)],
+    );
+    assert!(
+        confirm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&confirm.stderr)
+    );
+    assert!(stdout(&fta(tmp.path(), &ftad, &["whoami"])).contains("2FA on"));
+
+    // Without a code, a human-only command is refused (and says how to provide one)...
+    let no_code = fta_env(
+        tmp.path(),
+        &ftad,
+        "v\n",
+        &[],
+        &["secret", "put", "broker/x", "--stdin"],
+    );
+    assert!(!no_code.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_code.stderr).contains("FTA_OTP"),
+        "{}",
+        String::from_utf8_lossy(&no_code.stderr)
+    );
+    // ...and with FTA_OTP the code reaches the server: accepted, or refused as a replay of the
+    // confirmation step (same 30 s window) — never "second factor required".
+    let with_code = fta_env(
+        tmp.path(),
+        &ftad,
+        "v\n",
+        &[("FTA_OTP", &current_code(&secret))],
+        &["secret", "put", "broker/x", "--stdin"],
+    );
+    let err = String::from_utf8_lossy(&with_code.stderr);
+    assert!(
+        with_code.status.success() || err.contains("already used"),
+        "{err}"
+    );
+
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}

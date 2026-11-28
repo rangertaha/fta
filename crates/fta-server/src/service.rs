@@ -135,6 +135,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> PrincipalService for PrincipalApi
         Ok(Response::new(pb::WhoAmIResponse {
             principal: Some(principal_to_pb(&p)),
             authenticated_by: by.name().to_owned(),
+            totp_enrolled: self.id.totp_enrolled(&p.name).await?,
         }))
     }
 
