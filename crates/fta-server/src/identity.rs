@@ -81,11 +81,8 @@ pub fn owner_name_from_env() -> String {
 
 /// Generates a random access token (`fta_` + 64 hex characters).
 fn new_token() -> Result<String> {
-    use std::io::Read;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .context("reading /dev/urandom")?;
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("randomness unavailable: {e}"))?;
     Ok(format!("fta_{}", ContentHash::from_bytes(bytes)))
 }
 

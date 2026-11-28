@@ -10,6 +10,7 @@ mod format;
 mod identity;
 mod rpc;
 mod server;
+mod vault;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -49,6 +50,12 @@ enum Command {
     /// Read and verify the tamper-evident audit log.
     #[command(subcommand)]
     Audit(identity::AuditCmd),
+    /// Initialize, unseal and seal the secrets vault.
+    #[command(subcommand)]
+    Vault(vault::VaultCmd),
+    /// Store and read secrets (broker and provider keys, tokens).
+    #[command(subcommand)]
+    Secret(vault::SecretCmd),
 }
 
 /// Resolved locations for the selected instance.
@@ -108,6 +115,8 @@ async fn main() -> ExitCode {
             Command::Whoami => identity::whoami(&target).await,
             Command::Principal(cmd) => identity::principal(cmd, &target).await,
             Command::Audit(cmd) => identity::audit(cmd, &target).await,
+            Command::Vault(cmd) => vault::vault(cmd, &target).await,
+            Command::Secret(cmd) => vault::secret(cmd, &target).await,
         }
     }
     .await;

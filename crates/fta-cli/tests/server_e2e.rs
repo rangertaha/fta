@@ -171,3 +171,162 @@ fn principals_tokens_and_audit() {
 
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+fn fta_stdin(tmp: &Path, ftad: &Path, input: &str, args: &[&str]) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fta"))
+        .args(args)
+        .env("FTA_INSTANCE", "e2e")
+        .env("FTA_DATA_DIR", tmp.join("data"))
+        .env("FTA_SOCKET", tmp.join("ftad.sock"))
+        .env("FTA_FTAD_BIN", ftad)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("running fta");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn vault_survives_restart_sealed() {
+    let Some(ftad) = ftad_path() else {
+        eprintln!("skipped: ftad not built (run `cargo test --workspace`)");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+
+    let init = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "vault",
+            "init",
+            "--shares",
+            "3",
+            "--threshold",
+            "2",
+        ],
+    );
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(stdout(&init).trim()).unwrap();
+    let shares: Vec<String> = v["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(shares.len(), 3);
+
+    let put = fta_stdin(
+        tmp.path(),
+        &ftad,
+        "coinbase-key-123\n",
+        &["secret", "put", "broker/coinbase/main", "--stdin"],
+    );
+    assert!(
+        put.status.success(),
+        "{}",
+        String::from_utf8_lossy(&put.stderr)
+    );
+    let got = fta(
+        tmp.path(),
+        &ftad,
+        &["secret", "get", "broker/coinbase/main"],
+    );
+    assert_eq!(stdout(&got), "coinbase-key-123");
+    let ls = fta(tmp.path(), &ftad, &["secret", "ls"]);
+    assert!(
+        stdout(&ls).contains("broker/coinbase/main") && !stdout(&ls).contains("coinbase-key-123")
+    );
+
+    // Restart: the vault comes back sealed.
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+    let st = fta(tmp.path(), &ftad, &["vault", "status"]);
+    assert!(stdout(&st).contains("SEALED"), "{}", stdout(&st));
+    let sealed = fta(
+        tmp.path(),
+        &ftad,
+        &["secret", "get", "broker/coinbase/main"],
+    );
+    assert!(!sealed.status.success());
+    assert!(String::from_utf8_lossy(&sealed.stderr).contains("sealed"));
+
+    let unseal = fta_stdin(
+        tmp.path(),
+        &ftad,
+        &format!("{}\n{}\n", shares[2], shares[0]),
+        &["vault", "unseal", "--stdin"],
+    );
+    assert!(
+        unseal.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unseal.stderr)
+    );
+    assert!(stdout(&unseal).contains("unsealed"));
+    assert_eq!(
+        stdout(&fta(
+            tmp.path(),
+            &ftad,
+            &["secret", "get", "broker/coinbase/main"]
+        )),
+        "coinbase-key-123"
+    );
+
+    // An AI principal can't read it.
+    let me: serde_json::Value =
+        serde_json::from_str(stdout(&fta(tmp.path(), &ftad, &["--json", "whoami"])).trim())
+            .unwrap();
+    let owner = me["principal"]["name"].as_str().unwrap().to_owned();
+    let add = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "principal",
+            "add",
+            "bot",
+            "--kind",
+            "ai",
+            "--role",
+            "operator",
+            "--owner",
+            &owner,
+        ],
+    );
+    let token = serde_json::from_str::<serde_json::Value>(stdout(&add).trim()).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let denied = fta_as(
+        tmp.path(),
+        &ftad,
+        &token,
+        &["secret", "get", "broker/coinbase/main"],
+    );
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("human-only"));
+
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}

@@ -6,10 +6,13 @@ use crate::config::Config;
 use crate::identity::Identity;
 use crate::lock::DataDirLock;
 use crate::service::{AuditApi, PrincipalApi, ServerApi, ServerInfo};
+use crate::vault::{Vault, VaultApi};
 use anyhow::{Context, Result, bail};
 use fta_rpc::api::v1::audit_service_server::AuditServiceServer;
 use fta_rpc::api::v1::principal_service_server::PrincipalServiceServer;
+use fta_rpc::api::v1::secret_service_server::SecretServiceServer;
 use fta_rpc::api::v1::server_service_server::ServerServiceServer;
+use fta_rpc::api::v1::vault_service_server::VaultServiceServer;
 use fta_spi::ports::{Clock, KvStore};
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
@@ -113,7 +116,8 @@ where
     K: KvStore + 'static,
 {
     let started_at = clock.now();
-    let id = Arc::new(Identity::open(kv, clock, &config.data_dir, &config.owner).await?);
+    let id = Arc::new(Identity::open(kv.clone(), clock, &config.data_dir, &config.owner).await?);
+    let vault = VaultApi(Arc::new(Vault::new(id.clone(), kv, config.vault_kdf)));
 
     let socket_dir = config
         .socket_path
@@ -156,6 +160,8 @@ where
             .add_service(ServerServiceServer::new(server_api))
             .add_service(PrincipalServiceServer::new(principal_api))
             .add_service(AuditServiceServer::new(audit_api))
+            .add_service(VaultServiceServer::new(vault.clone()))
+            .add_service(SecretServiceServer::new(vault))
             .serve_with_incoming_shutdown(fta_rpc::uds::incoming(listener), async move {
                 // Resolves on the first `true`; an error means every sender is gone, which also
                 // means stop.

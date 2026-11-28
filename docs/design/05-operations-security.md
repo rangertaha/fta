@@ -16,6 +16,27 @@
 - **Storage**: SurrealDB 4.x embedded (SurrealKV) under `<data>/state`, through the `KvStore` port.
 - **Known limit until M1c/M1d**: a process running as the same OS user can omit the token and act as the owner. Human-only operations get interactive step-up authentication (TOTP or hardware key) with the vault work.
 
+### 6.6.1 The vault as implemented (M1c, single node)
+- **Crypto** (`fta_engine::vault`, pure):
+  - XChaCha20-Poly1305 envelope encryption, with a random DEK per version wrapped by the KEK;
+  - associated data binds `path` and `version`, so ciphertexts can't be swapped between secrets;
+  - Argon2id (64 MiB, t=3) for passphrase seals;
+  - Shamir K-of-N over GF(2⁸), with checksummed share strings (`fta-share-…`) that catch typos.
+- **Server** (`fta-server/src/vault.rs`):
+  - it **always starts sealed**, and holds the KEK only in memory, in a zeroizing `Secret`;
+  - a failed share combination starts the unseal over;
+  - storage holds ciphertext only (`vault/meta`, `vault/secret/<path>`).
+- **Access**:
+  - values (`get`, `put`, `rm`), `init` and `unseal` are admin-only and **human-only**, so **AI principals can never read or write a value**;
+  - operators may list metadata and seal;
+  - every call is audited with path and version, never the value.
+- **CLI**: `fta vault status|init|unseal|seal`, `fta secret put|get|ls|history|rm`. Values and passphrases come from a hidden prompt, `--stdin` or `--file`, **never argv**.
+- **Later**:
+  - TOTP step-up for human-only operations (M1c2);
+  - KMS/TPM auto-unseal (M4c);
+  - runtime leases to workloads and replication across nodes (M4/M5a);
+  - external secret stores (M8).
+
 ### 6.2 Observability (from M1)
 - **OpenTelemetry traces** for agent → order manager → Raft → gateway → broker, and for client → server → agent.
 - **Prometheus metrics**: feed lag, order round-trip time, Raft commit latency, lease renewals, gateway error rates, agent CPU and memory, job queue depth.

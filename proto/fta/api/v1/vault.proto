@@ -1,0 +1,129 @@
+// fta client API: the secrets vault (fta.api.v1). See docs/design/05-operations-security.md §6.6.
+// Secret values only travel over the owner-only local socket (or mTLS, from M1d).
+syntax = "proto3";
+
+package fta.api.v1;
+
+// Vault lifecycle: init, unseal, seal, status.
+service VaultService {
+  rpc Status(VaultStatusRequest) returns (VaultStatusResponse);
+  // Creates the vault key and its seal. Shamir shares are returned once and never stored.
+  rpc Init(VaultInitRequest) returns (VaultInitResponse);
+  // Provides one Shamir share, or the passphrase.
+  rpc Unseal(VaultUnsealRequest) returns (VaultStatusResponse);
+  // Forgets the vault key: no secret can be read until the vault is unsealed again.
+  rpc Seal(VaultSealRequest) returns (VaultStatusResponse);
+}
+
+// Secrets: versioned, encrypted values at paths like broker/coinbase/main.
+service SecretService {
+  rpc Put(PutSecretRequest) returns (PutSecretResponse);
+  rpc Get(GetSecretRequest) returns (GetSecretResponse);
+  // Metadata only, never values.
+  rpc List(ListSecretsRequest) returns (ListSecretsResponse);
+  rpc History(SecretHistoryRequest) returns (SecretHistoryResponse);
+  // Destroys every version.
+  rpc Remove(RemoveSecretRequest) returns (RemoveSecretResponse);
+}
+
+message VaultStatusRequest {}
+
+message VaultStatusResponse {
+  bool initialized = 1;
+  bool sealed = 2;
+  // "shamir" or "passphrase" (empty if not initialized).
+  string seal_type = 3;
+  uint32 shares = 4;
+  uint32 threshold = 5;
+  // Shares provided so far in the current unseal attempt.
+  uint32 shares_provided = 6;
+}
+
+message VaultInitRequest {
+  oneof seal {
+    ShamirSeal shamir = 1;
+    PassphraseSeal passphrase = 2;
+  }
+}
+
+message ShamirSeal {
+  uint32 shares = 1;
+  uint32 threshold = 2;
+}
+
+message PassphraseSeal {
+  string passphrase = 1;
+}
+
+message VaultInitResponse {
+  // The Shamir shares (shamir seal only). Shown once: store them separately and offline.
+  repeated string shares = 1;
+  VaultStatusResponse status = 2;
+}
+
+message VaultUnsealRequest {
+  oneof key {
+    string share = 1;
+    string passphrase = 2;
+  }
+}
+
+message VaultSealRequest {}
+
+message PutSecretRequest {
+  string path = 1;
+  bytes value = 2;
+}
+
+message PutSecretResponse {
+  uint32 version = 1;
+}
+
+message GetSecretRequest {
+  string path = 1;
+  // 0 = the current version.
+  uint32 version = 2;
+}
+
+message GetSecretResponse {
+  bytes value = 1;
+  uint32 version = 2;
+}
+
+message ListSecretsRequest {
+  // Only paths starting with this prefix.
+  string prefix = 1;
+}
+
+message SecretInfo {
+  string path = 1;
+  uint32 current_version = 2;
+  int64 updated_at_ns = 3;
+  string updated_by = 4;
+}
+
+message ListSecretsResponse {
+  repeated SecretInfo secrets = 1;
+}
+
+message SecretHistoryRequest {
+  string path = 1;
+}
+
+message SecretVersionInfo {
+  uint32 version = 1;
+  int64 created_at_ns = 2;
+  string created_by = 3;
+}
+
+message SecretHistoryResponse {
+  repeated SecretVersionInfo versions = 1;
+}
+
+message RemoveSecretRequest {
+  string path = 1;
+}
+
+message RemoveSecretResponse {
+  uint32 versions_destroyed = 1;
+}

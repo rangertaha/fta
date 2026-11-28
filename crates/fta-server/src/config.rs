@@ -15,6 +15,8 @@ pub struct Config {
     pub socket_path: PathBuf,
     /// Name for the local owner principal, used on first start only (default: `$USER`).
     pub owner: String,
+    /// Argon2id cost for new passphrase seals (tests use a cheap setting).
+    pub vault_kdf: fta_engine::vault::Kdf,
 }
 
 impl Config {
@@ -43,6 +45,7 @@ impl Config {
             data_dir,
             socket_path,
             owner: crate::identity::owner_name_from_env(),
+            vault_kdf: fta_engine::vault::Kdf::DEFAULT,
         })
     }
 }

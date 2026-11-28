@@ -104,13 +104,31 @@ pub enum Op {
     AuditList,
     /// Verify the audit hash chain.
     AuditVerify,
+    /// Read vault status (sealed, seal type).
+    VaultStatus,
+    /// Initialize the vault (create the KEK and its seal).
+    VaultInit,
+    /// Unseal the vault (provide a share or the passphrase).
+    VaultUnseal,
+    /// Seal the vault (forget the KEK). A restrictive action, open to operators.
+    VaultSeal,
+    /// List secret paths and versions (metadata only, never values).
+    SecretList,
+    /// Read a secret's version history (metadata only).
+    SecretHistory,
+    /// Read a secret's value.
+    SecretGet,
+    /// Write a new secret version.
+    SecretPut,
+    /// Destroy a secret and all its versions.
+    SecretRemove,
 }
 
 const ANY: &[Role] = &Role::ALL;
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 17] = [
         Self::WhoAmI,
         Self::ServerStatus,
         Self::ServerShutdown,
@@ -119,6 +137,15 @@ impl Op {
         Self::PrincipalRemove,
         Self::AuditList,
         Self::AuditVerify,
+        Self::VaultStatus,
+        Self::VaultInit,
+        Self::VaultUnseal,
+        Self::VaultSeal,
+        Self::SecretList,
+        Self::SecretHistory,
+        Self::SecretGet,
+        Self::SecretPut,
+        Self::SecretRemove,
     ];
 
     /// Stable name used in the audit log, e.g. `principal.add`.
@@ -132,22 +159,44 @@ impl Op {
             Self::PrincipalRemove => "principal.remove",
             Self::AuditList => "audit.list",
             Self::AuditVerify => "audit.verify",
+            Self::VaultStatus => "vault.status",
+            Self::VaultInit => "vault.init",
+            Self::VaultUnseal => "vault.unseal",
+            Self::VaultSeal => "vault.seal",
+            Self::SecretList => "secret.list",
+            Self::SecretHistory => "secret.history",
+            Self::SecretGet => "secret.get",
+            Self::SecretPut => "secret.put",
+            Self::SecretRemove => "secret.remove",
         }
     }
 
     /// Roles allowed to perform the operation (`admin` is always allowed too).
     pub const fn allowed_roles(self) -> &'static [Role] {
         match self {
-            Self::WhoAmI | Self::ServerStatus => ANY,
+            Self::WhoAmI | Self::ServerStatus | Self::VaultStatus => ANY,
             Self::ServerShutdown => &[Role::Operator],
             Self::PrincipalList | Self::PrincipalAdd | Self::PrincipalRemove => &[],
             Self::AuditList | Self::AuditVerify => &[Role::Operator],
+            Self::VaultUnseal | Self::VaultSeal | Self::SecretList | Self::SecretHistory => {
+                &[Role::Operator]
+            }
+            Self::VaultInit | Self::SecretGet | Self::SecretPut | Self::SecretRemove => &[],
         }
     }
 
     /// Human-only operations are never performed by AI principals (invariant 9).
     pub const fn human_only(self) -> bool {
-        matches!(self, Self::PrincipalAdd | Self::PrincipalRemove)
+        matches!(
+            self,
+            Self::PrincipalAdd
+                | Self::PrincipalRemove
+                | Self::VaultInit
+                | Self::VaultUnseal
+                | Self::SecretGet
+                | Self::SecretPut
+                | Self::SecretRemove
+        )
     }
 }
 
@@ -310,6 +359,27 @@ mod tests {
         }
     }
 
+    /// Invariant 11: no AI principal can read or write a secret value, whatever its roles.
+    #[test]
+    fn ai_never_touches_secret_values() {
+        let ai = principal(Kind::Ai, &Role::ALL);
+        for op in [
+            Op::SecretGet,
+            Op::SecretPut,
+            Op::SecretRemove,
+            Op::VaultInit,
+            Op::VaultUnseal,
+        ] {
+            assert!(authorize(&ai, op).is_err(), "{op:?}");
+        }
+        let operator = principal(Kind::Human, &[Role::Operator]);
+        assert!(authorize(&operator, Op::SecretList).is_ok());
+        assert!(
+            authorize(&operator, Op::SecretGet).is_err(),
+            "values are admin-only"
+        );
+    }
+
     #[test]
     fn disabled_is_denied_everything() {
         let mut admin = principal(Kind::Human, &[Role::Admin]);
@@ -363,7 +433,7 @@ mod tests {
         /// Invariant 9: an AI principal is never authorized for a human-only operation, and never
         /// gains admin power, whatever roles its (possibly corrupted) record claims.
         #[test]
-        fn ai_never_gets_human_only_or_admin_powers(roles in any_roles(), op_idx in 0usize..8) {
+        fn ai_never_gets_human_only_or_admin_powers(roles in any_roles(), op_idx in 0usize..Op::ALL.len()) {
             let op = Op::ALL[op_idx];
             let ai = Principal { roles: roles.clone(), ..principal(Kind::Ai, &[]) };
             if op.human_only() {
