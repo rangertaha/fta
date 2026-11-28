@@ -8,6 +8,7 @@
 //! - M1c: the secrets vault ([`vault`]).
 //! - M1d: remote access over mTLS ([`pki`], [`remote`]).
 //! - M1f: Prometheus metrics ([`metrics`]) and JSON logs.
+//! - M2a: backtests of agent binaries over the host protocol ([`runs`]).
 
 pub mod adapters;
 pub mod clock;
@@ -18,6 +19,7 @@ pub mod lock;
 pub mod metrics;
 pub mod pki;
 pub mod remote;
+pub mod runs;
 pub mod runtime;
 mod service;
 pub mod vault;

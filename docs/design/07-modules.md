@@ -10,7 +10,7 @@ The modules below are **logical modules**. **Implementation starts with 11 crate
 | `fta-ta` | MIT | indicators (batch + incremental). Separate because agents need it and it must stay MIT |
 | `fta-spi` | MIT | **L2 ports** (internal port traits: `Clock`, `BlobStore`, `KvStore`, …) + the public extension contracts (§7.2) |
 | `fta-rpc` | MIT | **adapter layer**: gRPC client/server stubs (tonic), the Unix-socket transport, standard instance paths (ADR-0004 amendment 2) |
-| `fta-agent` | MIT | Rust SDK, conformance kit, DAG/bundle runner core |
+| `fta-agent` | MIT | **sdk layer**: Rust SDK, conformance kit, DAG/bundle runner core (agents depend on it) |
 | `fta-testkit` | MIT | fakes, port contract suites, synthetic market generators |
 | `fta-engine` | AGPL | **all other L1 logic**: `oms`, `risk`, `simx`, `lease`, `feed`, `sched`, `gates`, `balance`, `manifest`, `shard`, `eval`, `alloc`, `lifecycle`, `experiment`, `search` (sans-IO; uses no ports) |
 | `fta-server` | AGPL | `ftad`: L3 adapters (feature-gated: `surreal`, `lake`, `raft`, `quic`, `wasm`, `shm`), L4 services, L5 API and host protocol |

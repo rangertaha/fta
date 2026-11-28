@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::identity::Identity;
 use crate::lock::DataDirLock;
 use crate::remote::{RemoteApi, TlsFiles};
+use crate::runs::RunApi;
 use crate::service::{AuditApi, PrincipalApi, ServerApi, ServerInfo};
 use crate::vault::{Vault, VaultApi};
 use anyhow::{Context, Result, bail};
@@ -13,6 +14,7 @@ use fta_rpc::api::v1::audit_service_server::AuditServiceServer;
 use fta_rpc::api::v1::auth_service_server::AuthServiceServer;
 use fta_rpc::api::v1::principal_service_server::PrincipalServiceServer;
 use fta_rpc::api::v1::remote_service_server::RemoteServiceServer;
+use fta_rpc::api::v1::run_service_server::RunServiceServer;
 use fta_rpc::api::v1::secret_service_server::SecretServiceServer;
 use fta_rpc::api::v1::server_service_server::ServerServiceServer;
 use fta_rpc::api::v1::vault_service_server::VaultServiceServer;
@@ -130,6 +132,7 @@ struct Services<K: KvStore, C: Clock> {
     audit: AuditApi<K, C>,
     vault: VaultApi<K, C>,
     remote: RemoteApi<K, C>,
+    runs: RunApi<K, C>,
 }
 
 impl<K: KvStore + 'static, C: Clock + 'static> Services<K, C> {
@@ -142,6 +145,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Services<K, C> {
             .add_service(SecretServiceServer::new(self.vault.clone()))
             .add_service(AuthServiceServer::new(self.vault.clone()))
             .add_service(RemoteServiceServer::new(self.remote.clone()))
+            .add_service(RunServiceServer::new(self.runs.clone()))
     }
 }
 
@@ -232,6 +236,16 @@ where
             kv: kv.clone(),
             data_dir: config.data_dir.clone(),
             instance: config.instance.clone(),
+        },
+        runs: RunApi {
+            id: id.clone(),
+            kv: kv.clone(),
+            data_dir: config.data_dir.clone(),
+            socket_dir: config
+                .socket_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| config.data_dir.clone()),
         },
     };
     drop(vault);

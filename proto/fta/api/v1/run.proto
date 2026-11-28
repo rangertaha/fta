@@ -1,0 +1,71 @@
+// fta client API: runs (backtests now; training and shadow runs later) (fta.api.v1).
+syntax = "proto3";
+
+package fta.api.v1;
+
+service RunService {
+  // Runs a backtest of an agent binary on a dataset and returns its report.
+  rpc Backtest(BacktestRequest) returns (RunReport);
+  // Recent runs, newest first.
+  rpc List(ListRunsRequest) returns (ListRunsResponse);
+  // One run's report.
+  rpc Get(GetRunRequest) returns (RunReport);
+}
+
+message BacktestRequest {
+  // Absolute path of the agent binary on the server's machine (local callers only, until
+  // artifacts can be published).
+  string agent_path = 1;
+  // "dev" (bundled synthetic BTC-USD, 2 years hourly) or "synthetic:seed=<n>,bars=<n>".
+  string dataset = 2;
+  // Parameters as a JSON object, e.g. {"fast":20,"slow":50}.
+  string params_json = 3;
+  // Starting cash in quote currency (fixed-point, scale 1e-9); 0 = 100,000.
+  int64 initial_cash = 4;
+  // Costs in basis points; set use_default_costs to apply 10 bps fee / 5 bps slippage.
+  uint32 fee_bps = 5;
+  uint32 slippage_bps = 6;
+  bool use_default_costs = 7;
+}
+
+message RunMetrics {
+  uint64 bars = 1;
+  uint64 fills = 2;
+  double initial_equity = 3;
+  double final_equity = 4;
+  double total_return = 5;
+  double max_drawdown = 6;
+  double sharpe = 7;
+  double exposure = 8;
+  double fees = 9;
+}
+
+// A run report, including its manifest (everything needed to reproduce it).
+message RunReport {
+  string run_id = 1;
+  string kind = 2;
+  string agent = 3;
+  // SHA-256 of the agent binary.
+  string agent_hash = 4;
+  string dataset = 5;
+  string params_json = 6;
+  uint32 fee_bps = 7;
+  uint32 slippage_bps = 8;
+  RunMetrics metrics = 9;
+  int64 started_at_ns = 10;
+  int64 duration_ns = 11;
+  string principal = 12;
+}
+
+message ListRunsRequest {
+  // Default 20, max 200.
+  uint32 limit = 1;
+}
+
+message ListRunsResponse {
+  repeated RunReport runs = 1;
+}
+
+message GetRunRequest {
+  string run_id = 1;
+}

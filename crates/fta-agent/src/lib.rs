@@ -1,11 +1,261 @@
 //! The fta agent SDK (MIT): `docs/design/02-agents.md` §3.4.
 //!
-//! Agents are binaries that wrap a strategy and talk to their local `ftad` over the host protocol.
-//! The SDK (`Agent::builder(..).strategy(..).run()`), the conformance kit and the DAG-bundle runner
-//! core arrive in M2. It depends only on `fta-core`, `fta-proto` and `fta-ta` (checked by
-//! `cargo xtask layers`).
+//! An agent is a binary that wraps a [`Strategy`]. `ftad` starts it (for a backtest, paper or
+//! live run) with `FTA_HOST_SOCKET` and `FTA_HOST_TOKEN` set; [`run`] connects, performs the
+//! handshake and drives the strategy: bars in, intents out, fills back. Time is the host's: the
+//! strategy never reads the wall clock, so the same binary behaves identically in every mode.
+//!
+//! ```no_run
+//! use fta_agent::{Ctx, Strategy};
+//! use fta_core::{Bar, Qty};
+//!
+//! struct BuyAndHold;
+//!
+//! impl Strategy for BuyAndHold {
+//!     fn on_bar(&mut self, ctx: &mut Ctx, bar: &Bar) {
+//!         if ctx.position(&bar.instrument_id).is_zero() {
+//!             ctx.target(&bar.instrument_id, Qty::ONE, "enter");
+//!         }
+//!     }
+//! }
+//!
+//! fn main() -> anyhow::Result<()> {
+//!     fta_agent::run("buy-and-hold", |_ctx| BuyAndHold)
+//! }
+//! ```
+
+use anyhow::{Context, Result, anyhow, bail};
+use fta_core::{Bar, DurationNs, InstrumentId, Nanos, Price, Qty};
+use fta_rpc::host::v1 as pb;
+use fta_rpc::host::v1::host_service_client::HostServiceClient;
+use std::collections::BTreeMap;
 
 pub use fta_core as core;
+pub use fta_ta as ta;
 
-/// The SDK version, reported to `ftad` in the host-protocol handshake.
+/// The SDK version, reported to `ftad` in the handshake.
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A fill of one of this agent's intents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fill {
+    /// Instrument.
+    pub instrument_id: InstrumentId,
+    /// The intent that caused it.
+    pub intent_seq: u64,
+    /// +1 buy, -1 sell.
+    pub side: i32,
+    /// Absolute quantity.
+    pub qty: Qty,
+    /// Fill price.
+    pub price: Price,
+    /// Fee paid.
+    pub fee: i64,
+    /// Fill time.
+    pub ts: Nanos,
+}
+
+/// What a strategy sees and does.
+pub struct Ctx {
+    params: serde_json::Value,
+    mode: String,
+    instruments: Vec<InstrumentId>,
+    positions: BTreeMap<InstrumentId, Qty>,
+    intents: Vec<pb::Intent>,
+    next_seq: u64,
+    now: Nanos,
+}
+
+impl Ctx {
+    fn new() -> Self {
+        Self {
+            params: serde_json::Value::Null,
+            mode: String::new(),
+            instruments: Vec::new(),
+            positions: BTreeMap::new(),
+            intents: Vec::new(),
+            next_seq: 1,
+            now: Nanos::EPOCH,
+        }
+    }
+
+    /// The run mode: `backtest`, `paper`, `live`, …
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    /// Instruments this agent receives.
+    pub fn instruments(&self) -> &[InstrumentId] {
+        &self.instruments
+    }
+
+    /// The current time: the close of the latest bar (host time, never the wall clock).
+    pub fn now(&self) -> Nanos {
+        self.now
+    }
+
+    /// A numeric parameter, or `default`.
+    pub fn param_f64(&self, name: &str, default: f64) -> f64 {
+        self.params
+            .get(name)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(default)
+    }
+
+    /// A non-negative integer parameter, or `default`.
+    pub fn param_usize(&self, name: &str, default: usize) -> usize {
+        self.params
+            .get(name)
+            .and_then(serde_json::Value::as_u64)
+            .map_or(default, |v| v as usize)
+    }
+
+    /// The current position (as of the latest fill).
+    pub fn position(&self, id: &InstrumentId) -> Qty {
+        self.positions.get(id).copied().unwrap_or(Qty::ZERO)
+    }
+
+    /// Requests a target position: positive long, negative short, zero flat. The host's order
+    /// manager and risk checks decide what is executed; in a backtest it fills at the next open.
+    pub fn target(&mut self, id: &InstrumentId, qty: Qty, reason: impl Into<String>) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.intents.push(pb::Intent {
+            seq,
+            instrument_id: id.to_string(),
+            kind: Some(pb::intent::Kind::TargetPosition(qty.raw())),
+            reason: reason.into(),
+        });
+    }
+}
+
+/// A trading strategy. Implement `on_bar`; the rest is optional.
+pub trait Strategy {
+    /// Called once after the handshake, before the first bar.
+    fn on_start(&mut self, _ctx: &mut Ctx) {}
+    /// Called for every finished bar.
+    fn on_bar(&mut self, ctx: &mut Ctx, bar: &Bar);
+    /// Called when one of this agent's intents is filled.
+    fn on_fill(&mut self, _ctx: &mut Ctx, _fill: &Fill) {}
+}
+
+fn bar_from(b: &pb::Bar) -> Result<Bar> {
+    Ok(Bar {
+        instrument_id: b
+            .instrument_id
+            .parse()
+            .map_err(|e| anyhow!("bad instrument id: {e}"))?,
+        ts_event: Nanos::from_raw(b.ts_event_ns),
+        interval: DurationNs::from_nanos(b.interval_ns),
+        open: Price::from_raw(b.open),
+        high: Price::from_raw(b.high),
+        low: Price::from_raw(b.low),
+        close: Price::from_raw(b.close),
+        volume: Qty::from_raw(b.volume),
+    })
+}
+
+/// Runs the agent: connects to the host in `FTA_HOST_SOCKET` and drives the strategy built by
+/// `make` (which receives the context, with parameters, after the handshake) until the host stops
+/// the run.
+pub fn run<S: Strategy>(name: &str, make: impl FnOnce(&Ctx) -> S) -> Result<()> {
+    let socket = std::env::var("FTA_HOST_SOCKET").context(
+        "FTA_HOST_SOCKET is not set: agents are started by ftad (e.g. `fta test <agent>`)",
+    )?;
+    let token = std::env::var("FTA_HOST_TOKEN").unwrap_or_default();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(session(name, &socket, &token, make))
+}
+
+async fn session<S: Strategy>(
+    name: &str,
+    socket: &str,
+    token: &str,
+    make: impl FnOnce(&Ctx) -> S,
+) -> Result<()> {
+    let channel = fta_rpc::uds::connect(socket)
+        .await
+        .with_context(|| format!("connecting to the host at {socket}"))?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<pb::AgentMessage>(64);
+    tx.send(pb::AgentMessage {
+        msg: Some(pb::agent_message::Msg::Hello(pb::Hello {
+            agent: name.to_owned(),
+            sdk_version: SDK_VERSION.to_owned(),
+            token: token.to_owned(),
+        })),
+    })
+    .await?;
+    let mut inbound = HostServiceClient::new(channel)
+        .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .map_err(|s| anyhow!("host refused the session: {}", s.message()))?
+        .into_inner();
+
+    let mut ctx = Ctx::new();
+    let mut strategy: Option<S> = None;
+    let mut make = Some(make);
+    while let Some(msg) = inbound
+        .message()
+        .await
+        .map_err(|s| anyhow!("host stream: {}", s.message()))?
+    {
+        match msg.msg {
+            Some(pb::host_message::Msg::Welcome(w)) => {
+                ctx.mode = w.mode;
+                ctx.params =
+                    serde_json::from_str(&w.params_json).unwrap_or(serde_json::Value::Null);
+                ctx.instruments = w
+                    .instruments
+                    .iter()
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                let Some(make) = make.take() else {
+                    bail!("duplicate welcome")
+                };
+                let mut s = make(&ctx);
+                s.on_start(&mut ctx);
+                strategy = Some(s);
+            }
+            Some(pb::host_message::Msg::Bar(b)) => {
+                let s = strategy.as_mut().context("bar before welcome")?;
+                let bar = bar_from(&b)?;
+                ctx.now = bar.close_time();
+                s.on_bar(&mut ctx, &bar);
+            }
+            Some(pb::host_message::Msg::Fill(f)) => {
+                let s = strategy.as_mut().context("fill before welcome")?;
+                let id: InstrumentId = f
+                    .instrument_id
+                    .parse()
+                    .map_err(|e| anyhow!("bad instrument id: {e}"))?;
+                let pos = ctx.position(&id).raw() + i64::from(f.side) * f.qty;
+                ctx.positions.insert(id.clone(), Qty::from_raw(pos));
+                let fill = Fill {
+                    instrument_id: id,
+                    intent_seq: f.intent_seq,
+                    side: f.side,
+                    qty: Qty::from_raw(f.qty),
+                    price: Price::from_raw(f.price),
+                    fee: f.fee,
+                    ts: Nanos::from_raw(f.ts_event_ns),
+                };
+                s.on_fill(&mut ctx, &fill);
+            }
+            Some(pb::host_message::Msg::Barrier(b)) => {
+                let intents = std::mem::take(&mut ctx.intents);
+                tx.send(pb::AgentMessage {
+                    msg: Some(pb::agent_message::Msg::Ack(pb::BarrierAck {
+                        seq: b.seq,
+                        intents,
+                    })),
+                })
+                .await
+                .map_err(|_| anyhow!("host closed the session"))?;
+            }
+            Some(pb::host_message::Msg::Stop(_)) | None => break,
+        }
+    }
+    Ok(())
+}

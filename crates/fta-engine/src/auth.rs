@@ -132,13 +132,17 @@ pub enum Op {
     RemoteRevoke,
     /// List client certificates.
     RemoteList,
+    /// Run a backtest of an agent.
+    RunBacktest,
+    /// Read run reports.
+    RunRead,
 }
 
 const ANY: &[Role] = &Role::ALL;
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 24] = [
         Self::WhoAmI,
         Self::ServerStatus,
         Self::ServerShutdown,
@@ -161,6 +165,8 @@ impl Op {
         Self::RemoteIssue,
         Self::RemoteRevoke,
         Self::RemoteList,
+        Self::RunBacktest,
+        Self::RunRead,
     ];
 
     /// Stable name used in the audit log, e.g. `principal.add`.
@@ -188,6 +194,8 @@ impl Op {
             Self::RemoteIssue => "remote.issue",
             Self::RemoteRevoke => "remote.revoke",
             Self::RemoteList => "remote.list",
+            Self::RunBacktest => "run.backtest",
+            Self::RunRead => "run.read",
         }
     }
 
@@ -195,6 +203,8 @@ impl Op {
     pub const fn allowed_roles(self) -> &'static [Role] {
         match self {
             Self::WhoAmI | Self::ServerStatus | Self::VaultStatus | Self::TotpEnroll => ANY,
+            Self::RunRead => ANY,
+            Self::RunBacktest => &[Role::Developer],
             Self::ServerShutdown => &[Role::Operator],
             Self::PrincipalList | Self::PrincipalAdd | Self::PrincipalRemove => &[],
             Self::AuditList | Self::AuditVerify => &[Role::Operator],

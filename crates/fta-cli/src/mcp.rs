@@ -17,6 +17,7 @@ use fta_rpc::api::v1 as pb;
 use fta_rpc::api::v1::audit_service_client::AuditServiceClient;
 use fta_rpc::api::v1::principal_service_client::PrincipalServiceClient;
 use fta_rpc::api::v1::remote_service_client::RemoteServiceClient;
+use fta_rpc::api::v1::run_service_client::RunServiceClient;
 use fta_rpc::api::v1::secret_service_client::SecretServiceClient;
 use fta_rpc::api::v1::server_service_client::ServerServiceClient;
 use fta_rpc::api::v1::vault_service_client::VaultServiceClient;
@@ -91,6 +92,23 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
             "List issued remote-access client certificates (operator role).",
             no_args(),
         ),
+        Op::RunBacktest => (
+            "Backtest an agent binary on a dataset (developer role). Fills happen at the next bar's open; the report includes return, max drawdown, Sharpe, fills and the run manifest (agent hash, dataset, params, costs).",
+            json!({ "type": "object", "properties": {
+                "agent_path": { "type": "string", "description": "Absolute path of the agent binary on the server's machine." },
+                "dataset": { "type": "string", "default": "dev", "description": "\"dev\" or \"synthetic:seed=N,bars=N\"." },
+                "params": { "type": "object", "description": "Strategy parameters, e.g. {\"fast\": 10, \"slow\": 40}." },
+                "fee_bps": { "type": "integer", "minimum": 0, "default": 10 },
+                "slippage_bps": { "type": "integer", "minimum": 0, "default": 5 } },
+                "required": ["agent_path"], "additionalProperties": false }),
+        ),
+        Op::RunRead => (
+            "Read run reports: one run by id, or the most recent runs (newest first).",
+            json!({ "type": "object", "properties": {
+                "run_id": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
+                "additionalProperties": false }),
+        ),
         // Human-only operations have no tool (see `tool_name`).
         _ => ("", no_args()),
     }
@@ -115,6 +133,7 @@ struct Clients {
     vault: VaultServiceClient<Ch>,
     secrets: SecretServiceClient<Ch>,
     remote: RemoteServiceClient<Ch>,
+    runs: RunServiceClient<Ch>,
 }
 
 impl Clients {
@@ -125,7 +144,8 @@ impl Clients {
             audit: AuditServiceClient::with_interceptor(ch.clone(), b.clone()),
             vault: VaultServiceClient::with_interceptor(ch.clone(), b.clone()),
             secrets: SecretServiceClient::with_interceptor(ch.clone(), b.clone()),
-            remote: RemoteServiceClient::with_interceptor(ch, b),
+            remote: RemoteServiceClient::with_interceptor(ch.clone(), b.clone()),
+            runs: RunServiceClient::with_interceptor(ch, b),
         }
     }
 }
@@ -260,6 +280,59 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                 .certs;
             json!({ "certs": certs.iter().map(|x| json!({ "principal": x.principal, "fingerprint": x.fingerprint })).collect::<Vec<_>>() })
         }
+        Op::RunBacktest => {
+            let agent_path = str_arg(args, "agent_path")
+                .ok_or("missing required argument: agent_path")?
+                .to_owned();
+            let r = c
+                .runs
+                .backtest(pb::BacktestRequest {
+                    agent_path,
+                    dataset: str_arg(args, "dataset").unwrap_or("dev").to_owned(),
+                    params_json: args
+                        .get("params")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}))
+                        .to_string(),
+                    initial_cash: 0,
+                    fee_bps: args.get("fee_bps").and_then(Value::as_u64).unwrap_or(10) as u32,
+                    slippage_bps: args
+                        .get("slippage_bps")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5) as u32,
+                    use_default_costs: false,
+                })
+                .await
+                .map_err(e)?
+                .into_inner();
+            crate::runs::report_json(&r)
+        }
+        Op::RunRead => match str_arg(args, "run_id") {
+            Some(id) => crate::runs::report_json(
+                &c.runs
+                    .get(pb::GetRunRequest {
+                        run_id: id.to_owned(),
+                    })
+                    .await
+                    .map_err(e)?
+                    .into_inner(),
+            ),
+            None => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10)
+                    .clamp(1, 50) as u32;
+                let runs = c
+                    .runs
+                    .list(pb::ListRunsRequest { limit })
+                    .await
+                    .map_err(e)?
+                    .into_inner()
+                    .runs;
+                json!({ "runs": runs.iter().map(crate::runs::report_json).collect::<Vec<_>>() })
+            }
+        },
         _ => return Err(format!("{name} is not available over MCP")),
     })
 }

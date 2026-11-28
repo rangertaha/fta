@@ -21,7 +21,7 @@ usage: cargo xtask <command>
 commands:
   layers                                   check layer, license and dependency rules
   new <name> --layer <layer> [--license mit|agpl] [--bin]
-                                           create a crate (layers: base, domain, interface, test, app, tool)
+                                           create a crate (layers: base, domain, interface, adapter, sdk, test, app, tool)
   affected [--base <ref>] [--cargo-args]   crates changed since <ref> (default: main) and their dependents
   new-plugin                               plugin generator (available from M2)";
 

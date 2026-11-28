@@ -19,3 +19,12 @@ pub mod api {
         include!(concat!(env!("OUT_DIR"), "/fta.api.v1.rs"));
     }
 }
+
+/// The host protocol (`fta.host.*`): agent ⇄ local ftad.
+pub mod host {
+    /// Version 1 of the host protocol.
+    #[allow(missing_docs, clippy::all)]
+    pub mod v1 {
+        include!(concat!(env!("OUT_DIR"), "/fta.host.v1.rs"));
+    }
+}

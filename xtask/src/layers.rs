@@ -7,7 +7,7 @@
 //! 3. **License boundary (ADR-0002)**: an MIT crate never depends on an AGPL crate.
 //! 4. `base`, `domain` and `interface` crates don't depend on async runtimes, network, storage or
 //!    query-engine crates: domain logic is sans-IO (`docs/design/07-modules.md` §8.3). I/O lives in
-//!    `adapter` crates (layer order: base < domain < interface < adapter < test < app).
+//!    `adapter` crates (layer order: base < domain < interface < adapter < sdk < test < app).
 //! 5. `fta-agent` depends only on `fta-core`, `fta-proto`, `fta-ta` and `fta-rpc`.
 //! 6. `fta-cli` never depends on `fta-server`.
 

@@ -743,3 +743,121 @@ fn mcp_server_for_ai_agents() {
 
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+fn ref_trend_path() -> Option<PathBuf> {
+    let fta = PathBuf::from(env!("CARGO_BIN_EXE_fta"));
+    let p = fta.parent()?.join("ref-trend");
+    p.is_file().then_some(p)
+}
+
+#[test]
+fn backtest_inner_loop() {
+    let (Some(ftad), Some(agent)) = (ftad_path(), ref_trend_path()) else {
+        eprintln!("skipped: ftad/ref-trend not built (run `cargo test --workspace`)");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+    let agent = agent.to_str().unwrap();
+    let small = "synthetic:seed=7,bars=3000";
+
+    let run = |extra: &[&str]| -> serde_json::Value {
+        let mut args = vec!["--json", "test", agent, "--dataset", small];
+        args.extend_from_slice(extra);
+        let o = fta(tmp.path(), &ftad, &args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_str(stdout(&o).trim()).unwrap()
+    };
+    let a = run(&[]);
+    let b = run(&[]);
+    let c = run(&["-p", "fast=10", "-p", "slow=30"]);
+    assert_eq!(
+        a["metrics"], b["metrics"],
+        "same binary, data and params: identical results"
+    );
+    assert_eq!(a["agent_hash"], b["agent_hash"]);
+    assert_eq!(a["metrics"]["bars"], 3000);
+    assert!(
+        a["metrics"]["fills"].as_u64().unwrap() > 0,
+        "the strategy trades"
+    );
+    assert_ne!(a["metrics"], c["metrics"], "parameters change the result");
+    assert_eq!(c["params"], serde_json::json!({ "fast": 10, "slow": 30 }));
+
+    let ls = fta(tmp.path(), &ftad, &["--json", "runs", "ls"]);
+    let runs: Vec<serde_json::Value> = serde_json::from_str(stdout(&ls).trim()).unwrap();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0]["run_id"], c["run_id"], "newest first");
+    let id_a = a["run_id"].as_str().unwrap();
+    let id_c = c["run_id"].as_str().unwrap();
+    let show = fta(tmp.path(), &ftad, &["runs", "show", &id_a[..20]]);
+    assert!(stdout(&show).contains("ref-trend"), "{}", stdout(&show));
+    let diff = fta(tmp.path(), &ftad, &["runs", "diff", id_a, id_c]);
+    assert!(
+        stdout(&diff).contains("param fast") && stdout(&diff).contains("same binary"),
+        "{}",
+        stdout(&diff)
+    );
+
+    let bad = fta(
+        tmp.path(),
+        &ftad,
+        &["test", "/bin/true", "--dataset", small],
+    );
+    assert!(
+        !bad.status.success(),
+        "a binary that isn't an agent fails cleanly"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("exited before connecting"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // An AI developer can backtest over MCP.
+    let me: serde_json::Value =
+        serde_json::from_str(stdout(&fta(tmp.path(), &ftad, &["--json", "whoami"])).trim())
+            .unwrap();
+    let owner = me["principal"]["name"].as_str().unwrap().to_owned();
+    let add = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "principal",
+            "add",
+            "dev-bot",
+            "--kind",
+            "ai",
+            "--role",
+            "developer",
+            "--owner",
+            &owner,
+        ],
+    );
+    let token = serde_json::from_str::<serde_json::Value>(stdout(&add).trim()).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"run_backtest","arguments":{{"agent_path":"{agent}","dataset":"{small}","params":{{"fast":12}}}}}}}}"#
+    );
+    let out = fta_env(
+        tmp.path(),
+        &ftad,
+        &format!("{call}\n"),
+        &[("FTA_TOKEN", &token)],
+        &["mcp"],
+    );
+    let reply: serde_json::Value =
+        serde_json::from_str(stdout(&out).lines().next().unwrap()).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["principal"], "dev-bot");
+    assert_eq!(reply["result"]["structuredContent"]["params"]["fast"], 12);
+
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}

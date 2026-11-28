@@ -25,3 +25,13 @@ pub mod api {
         include!(concat!(env!("OUT_DIR"), "/fta.api.v1.rs"));
     }
 }
+
+/// The host protocol (`fta.host.*`): service stubs plus the shared message types.
+pub mod host {
+    /// Version 1 of the host protocol.
+    #[allow(missing_docs, clippy::all)]
+    pub mod v1 {
+        pub use fta_proto::host::v1::*;
+        include!(concat!(env!("OUT_DIR"), "/fta.host.v1.rs"));
+    }
+}

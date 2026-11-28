@@ -6,6 +6,8 @@
 //!
 //! - [`auth`] (M1b): principals, roles, the operation catalog and authorization rules.
 //! - [`audit`] (M1b): the hash-chained, append-only audit log.
+//! - [`backtest`] (M2a): simulated exchange, portfolio and run metrics (fills at the next open).
+//! - [`synth`] (M2a): deterministic synthetic markets and the bundled dev dataset.
 //! - [`totp`] (M1c2): RFC 6238 one-time codes for step-up authentication.
 //! - [`vault`] (M1c): envelope encryption, seals (passphrase, Shamir) and secret records.
 //!
@@ -13,5 +15,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod backtest;
+pub mod synth;
 pub mod totp;
 pub mod vault;
