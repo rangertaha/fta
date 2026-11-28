@@ -21,3 +21,12 @@ The boundaries stay the same, with far less overhead. A split is a mechanical re
 The internal **port traits** (`Clock`, `BlobStore`, `KvStore`, …) live in **`fta-spi`** (MIT, layer `interface`), not in `fta-engine`. Two reasons:
 - `fta-testkit` is MIT and must implement fakes for the ports, so the ports can't sit in an AGPL crate;
 - domain logic in `fta-engine` is sans-IO and never uses ports; only services in `fta-server` do.
+
+## Amendment 2 (2026-11-28, M1a): an 11th crate, `fta-rpc`, and the `adapter` layer
+- gRPC stubs need `tonic`, which is not allowed in sans-IO layers, and agents need the stubs too, so they must be MIT. **`fta-rpc`** (MIT) holds:
+  - the gRPC client and server stubs;
+  - the Unix-socket transport;
+  - the standard instance paths shared by `ftad` and `fta`.
+- It sits in a new **`adapter`** layer (L3: I/O allowed). The layer order is `base < domain < interface < adapter < test < app`, enforced by `cargo xtask layers`.
+- `fta-proto` keeps only the protobuf **messages** (prost, no networking). `fta-rpc` generates the service stubs against them with `extern_path`, so there is one set of message types.
+- This is the split rule in action: a license boundary plus isolation of heavy dependencies.

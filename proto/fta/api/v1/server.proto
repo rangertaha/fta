@@ -1,0 +1,42 @@
+// fta client API, server service (fta.api.v1).
+// Clients (fta CLI, fta mcp) talk to ftad through this API only.
+// Compatibility: additive changes only within v1 (checked by `buf breaking` from M1f).
+syntax = "proto3";
+
+package fta.api.v1;
+
+// Server lifecycle and status.
+service ServerService {
+  // Returns the server's identity, version and uptime.
+  rpc Status(StatusRequest) returns (StatusResponse);
+  // Asks the server to shut down gracefully.
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  // ftad version (semver).
+  string version = 1;
+  // Instance name ("default" unless started with --instance).
+  string instance = 2;
+  // Process id of the server.
+  uint32 pid = 3;
+  // UTC nanoseconds since the Unix epoch when the server started.
+  int64 started_at_ns = 4;
+  // UTC nanoseconds since the Unix epoch, as read by the server's clock.
+  int64 now_ns = 5;
+  // Absolute path of the server's data directory.
+  string data_dir = 6;
+  // Absolute path of the client socket.
+  string socket_path = 7;
+  // API protocol id, e.g. "fta.api.v1".
+  string api = 8;
+}
+
+message ShutdownRequest {
+  // Free-text reason, recorded in the server log.
+  string reason = 1;
+}
+
+message ShutdownResponse {}

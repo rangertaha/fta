@@ -1,0 +1,13 @@
+//! Compiles the protobuf schemas in `proto/` with protox (pure Rust, no `protoc` needed).
+
+use std::path::PathBuf;
+
+const PROTOS: &[&str] = &["fta/api/v1/server.proto"];
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proto");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let fds = protox::compile(PROTOS.iter().map(|p| root.join(p)), [&root])?;
+    prost_build::Config::new().compile_fds(fds)?;
+    Ok(())
+}

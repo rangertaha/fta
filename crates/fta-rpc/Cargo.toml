@@ -1,0 +1,28 @@
+[package]
+name = "fta-rpc"
+description = "fta RPC: gRPC client and server stubs and the Unix-socket transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+
+[package.metadata.fta]
+layer = "adapter"
+
+[dependencies]
+fta-proto.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tower.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
+[lints]
+workspace = true

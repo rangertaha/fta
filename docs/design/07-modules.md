@@ -1,14 +1,15 @@
 <!-- fta design docs. Section numbers (§N.M) are global across docs/design/. Start with docs/design/README.md. -->
 
 ## 8. Modules: logical, independently testable, easy to create
-### 8.0 Start with 10 crates (ADR-0004)
-The modules below are **logical modules**. **Implementation starts with 10 crates**, and each logical module is a Rust module (`mod`) inside one of them, with the same layering (checked at module level by `cargo xtask layers`). A module becomes its own crate only when it crosses a license boundary, needs heavy-dependency isolation, is published separately, or needs it for compile time or test isolation.
+### 8.0 Start with 11 crates (ADR-0004)
+The modules below are **logical modules**. **Implementation starts with 11 crates**, and each logical module is a Rust module (`mod`) inside one of them, with the same layering (checked at module level by `cargo xtask layers`). A module becomes its own crate only when it crosses a license boundary, needs heavy-dependency isolation, is published separately, or needs it for compile time or test isolation.
 | Crate | License | Contains (logical modules) |
 |---|---|---|
 | `fta-core` | MIT | L0 types (ids, fixed-point, time, market data, orders, errors) |
 | `fta-proto` | MIT | protobuf schemas + codecs (batch/delta, interning, Arrow envelope) |
 | `fta-ta` | MIT | indicators (batch + incremental). Separate because agents need it and it must stay MIT |
 | `fta-spi` | MIT | **L2 ports** (internal port traits: `Clock`, `BlobStore`, `KvStore`, …) + the public extension contracts (§7.2) |
+| `fta-rpc` | MIT | **adapter layer**: gRPC client/server stubs (tonic), the Unix-socket transport, standard instance paths (ADR-0004 amendment 2) |
 | `fta-agent` | MIT | Rust SDK, conformance kit, DAG/bundle runner core |
 | `fta-testkit` | MIT | fakes, port contract suites, synthetic market generators |
 | `fta-engine` | AGPL | **all other L1 logic**: `oms`, `risk`, `simx`, `lease`, `feed`, `sched`, `gates`, `balance`, `manifest`, `shard`, `eval`, `alloc`, `lifecycle`, `experiment`, `search` (sans-IO; uses no ports) |

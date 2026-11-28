@@ -14,6 +14,8 @@ pub enum Layer {
     Domain,
     /// L2 ports and extension contracts.
     Interface,
+    /// L3 adapters: I/O implementations (RPC, storage, network). May use runtimes.
+    Adapter,
     /// Test kit (dev-dependency only).
     Test,
     /// Applications: servers, CLIs, SDKs that users link.
@@ -28,6 +30,7 @@ impl Layer {
             "base" => Self::Base,
             "domain" => Self::Domain,
             "interface" => Self::Interface,
+            "adapter" => Self::Adapter,
             "test" => Self::Test,
             "app" => Self::App,
             "tool" => Self::Tool,
@@ -40,6 +43,7 @@ impl Layer {
             Self::Base => "base",
             Self::Domain => "domain",
             Self::Interface => "interface",
+            Self::Adapter => "adapter",
             Self::Test => "test",
             Self::App => "app",
             Self::Tool => "tool",

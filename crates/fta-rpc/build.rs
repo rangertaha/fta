@@ -1,0 +1,18 @@
+//! Generates gRPC client and server stubs. Message types are not regenerated: they come from
+//! `fta-proto` (`extern_path`), so every crate shares one set of types.
+
+use std::path::PathBuf;
+
+const PROTOS: &[&str] = &["fta/api/v1/server.proto"];
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proto");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let fds = protox::compile(PROTOS.iter().map(|p| root.join(p)), [&root])?;
+    tonic_prost_build::configure()
+        .build_client(true)
+        .build_server(true)
+        .extern_path(".fta.api.v1", "::fta_proto::api::v1")
+        .compile_fds(fds)?;
+    Ok(())
+}
