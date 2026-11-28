@@ -89,6 +89,8 @@ pub struct PlanRequest {
     pub to: String,
     /// Only these instruments (`None`: all, for datasets that allow it).
     pub instruments: Option<BTreeSet<InstrumentId>>,
+    /// The current time (UTC ns), from the server's clock: units ending after it are incomplete.
+    pub now_ns: i64,
 }
 
 /// One unit of work: a day file, or an (instrument, time range) chunk of a REST API.
@@ -201,6 +203,26 @@ pub fn dates(from: &str, to: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Splits `[from, to]` into consecutive chunks of at most `days` dates.
+pub fn chunk_dates(from: &str, to: &str, days: usize) -> Result<Vec<Vec<String>>> {
+    Ok(dates(from, to)?
+        .chunks(days.max(1))
+        .map(<[String]>::to_vec)
+        .collect())
+}
+
+/// The UTC time range `[start, end)` (ns) covered by a unit's dates.
+pub fn unit_range_ns(unit: &Unit) -> Result<(i64, i64)> {
+    const DAY: i64 = 86_400_000_000_000;
+    let (Some(first), Some(last)) = (unit.dates.first(), unit.dates.last()) else {
+        bail!("unit {} has no dates", unit.id);
+    };
+    Ok((
+        days_from_civil(first)? * DAY,
+        (days_from_civil(last)? + 1) * DAY,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +239,8 @@ mod tests {
         );
         assert!(days_from_civil("2024-13-01").is_err());
         assert!(days_from_civil("2024-1-01").is_err());
+        let c = chunk_dates("2025-01-01", "2025-01-05", 2).unwrap();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[2], ["2025-01-05"]);
     }
 }

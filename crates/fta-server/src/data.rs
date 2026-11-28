@@ -336,6 +336,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Data<K, C> {
                     from: job.from.clone(),
                     to: job.to.clone(),
                     instruments,
+                    now_ns: self.id.now().raw(),
                 },
                 force: job.force,
             };
@@ -510,6 +511,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
                     from: r.from.clone(),
                     to: r.to.clone(),
                     instruments: (!instruments.is_empty()).then(|| instruments.clone()),
+                    now_ns: d.id.now().raw(),
                 },
                 force: r.force,
             };

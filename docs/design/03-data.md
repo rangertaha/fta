@@ -151,6 +151,23 @@ provider plugin ─► 1. fetch (raw, rate-limited, checkpointed)
 - **Verified against the real bucket** (2025-11-03 files): stocks, crypto (day and minute), forex and indices parse with 0 rejected rows; 200 days are imported in 0.6 s in a debug build.
 - **Not yet**: trades and quotes tables, other providers, pinned datasets (§4.2), compaction, and remote reads (§4.3).
 
+### 4.1.1b Crypto venues (M3d)
+All three need no key, and their requests must name instruments.
+
+| Provider | Datasets | Source | Units | Notes |
+|---|---|---|---|---|
+| `coinbase` | `spot-1m`, `spot-1h`, `spot-1d` → `BTC-USD.COINBASE` | Advanced Trade public candles (300 per request, ~10 req/s) | per instrument: 1 day (1m), 12 days (1h), 300 days (1d) | fta's first trading venue |
+| `kraken` | `spot-1m`, `spot-1h`, `spot-1d` → `BTC-USD.KRAKEN` (pair `XBTUSD`) | OHLC for units inside the last-720-candle window, else **rebuilt from trades** (1000 per call, ~1 call/s); `FTA_KRAKEN_ENDPOINT=file:///dir` imports the official OHLCVT archive (`<PAIR>_<minutes>.csv`) | as Coinbase; one unit per instrument for archives | The forming candle is dropped; Kraken's in-body rate-limit errors are retried |
+| `binance` | `spot-1m`, `spot-1h`, `spot-1d` → `BTC-USDT.BINANCE` | `data.binance.vision` monthly zips for past months, daily zips for the current month | per instrument and file | Data only (Binance doesn't serve US trading); timestamps are ms before 2025 and µs after; a 404 within 3 days of the period's end is "not yet published" |
+
+- **Incomplete units**: a unit ending after "now" (from the server's clock, `PlanRequest.now_ns`) is never checkpointed, so today's bars are refetched on the next run.
+- **Verified live (2026-11-28)**:
+  - Coinbase: 1,440 one-minute bars for 2025-01-02.
+  - Binance: 44,640 one-minute bars for January 2025.
+  - Kraken: daily bars via OHLC, and 1m LTC-GBP bars for 2023-03-01 rebuilt from trades.
+  - All pass the conformance kit.
+  - Average BTC daily close for January 2025: Coinbase 100,004.67 vs Kraken 99,993.10.
+
 ### 4.1.2 Indicators (M3c)
 - **`fta-indicators`** (AGPL, domain layer, no dependencies) holds **307 indicators** in 11 groups (overlap, momentum, volatility, volume, statistic, cycle, candlestick, price, trend, operator, …), ported from the author's `massive-ta`.
   - Each indicator is a batch function over `f64` slices, plus a registry entry with its name, group, inputs, parameters with defaults, and outputs.

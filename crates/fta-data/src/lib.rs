@@ -11,9 +11,13 @@
 //! - [`sync`]: the shared engine: resumable, idempotent backfill from any provider into the lake.
 
 pub mod bars;
+pub mod binance;
+pub mod coinbase;
 pub mod conformance;
 pub mod features;
+pub mod http;
 pub mod indicators_sql;
+pub mod kraken;
 pub mod lake;
 pub mod massive;
 pub mod provider;
