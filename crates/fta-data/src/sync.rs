@@ -369,6 +369,7 @@ pub(crate) mod tests {
                 from: "2025-01-01".into(),
                 to: "2025-01-31".into(),
                 instruments: Some([aapl.clone()].into()),
+                now_ns: i64::MAX,
             },
             force: false,
         };
