@@ -111,6 +111,10 @@ pub struct Unit {
     pub instruments: Option<BTreeSet<InstrumentId>>,
     /// Provider-private locator (object key, URL, …).
     pub locator: String,
+    /// The exact UTC time span `[start, end)` (ns) the unit covers, when it isn't whole UTC days
+    /// (e.g. a US stock day file runs from New York midnight to New York midnight). `None`: from
+    /// the first date's 00:00 UTC to the day after the last. A write replaces exactly this span.
+    pub span: Option<(i64, i64)>,
 }
 
 /// Canonical rows produced from one unit.
@@ -213,9 +217,12 @@ pub fn chunk_dates(from: &str, to: &str, days: usize) -> Result<Vec<Vec<String>>
         .collect())
 }
 
-/// The UTC time range `[start, end)` (ns) covered by a unit's dates.
+/// The UTC time range `[start, end)` (ns) a unit covers: its [`Unit::span`], or its dates.
 pub fn unit_range_ns(unit: &Unit) -> Result<(i64, i64)> {
     const DAY: i64 = 86_400_000_000_000;
+    if let Some(span) = unit.span {
+        return Ok(span);
+    }
     let (Some(first), Some(last)) = (unit.dates.first(), unit.dates.last()) else {
         bail!("unit {} has no dates", unit.id);
     };
@@ -223,6 +230,46 @@ pub fn unit_range_ns(unit: &Unit) -> Result<(i64, i64)> {
         days_from_civil(first)? * DAY,
         (days_from_civil(last)? + 1) * DAY,
     ))
+}
+
+/// Whether US daylight saving time is in effect at local midnight starting `date` (the switch
+/// happens at 02:00, so midnight belongs to the old regime). Rules: since 2007, second Sunday of
+/// March to first Sunday of November; 1987–2006, first Sunday of April to last Sunday of October.
+pub fn us_dst_at_midnight(date: &str) -> Result<bool> {
+    let day = days_from_civil(date)?;
+    let year: i64 = date[..4].parse()?;
+    // Weekday of a Unix day: 1970-01-01 was a Thursday (0 = Sunday).
+    let weekday = |d: i64| (d + 4).rem_euclid(7);
+    let nth_sunday = |month: i64, n: i64| -> Result<i64> {
+        let first = days_from_civil(&format!("{year:04}-{month:02}-01"))?;
+        Ok(first + (7 - weekday(first)).rem_euclid(7) + 7 * (n - 1))
+    };
+    let last_sunday = |month: i64| -> Result<i64> {
+        let next = if month == 12 {
+            format!("{:04}-01-01", year + 1)
+        } else {
+            format!("{year:04}-{:02}-01", month + 1)
+        };
+        let last = days_from_civil(&next)? - 1;
+        Ok(last - weekday(last))
+    };
+    let (start, end) = if year >= 2007 {
+        (nth_sunday(3, 2)?, nth_sunday(11, 1)?)
+    } else {
+        (nth_sunday(4, 1)?, last_sunday(10)?)
+    };
+    Ok(day > start && day <= end)
+}
+
+/// The UTC instant (ns) of local midnight starting `date` in a US zone with standard offset
+/// `std_hours` behind UTC (Eastern 5, Central 6).
+pub fn us_local_midnight(date: &str, std_hours: i64) -> Result<i64> {
+    let offset = if us_dst_at_midnight(date)? {
+        std_hours - 1
+    } else {
+        std_hours
+    };
+    Ok(days_from_civil(date)? * 86_400_000_000_000 + offset * 3_600_000_000_000)
 }
 
 /// Parses an RFC 3339 UTC-or-offset timestamp (`2025-01-02T05:00:00Z`,
@@ -293,6 +340,25 @@ mod tests {
             Some(1_735_776_000_500_000_000)
         );
         assert_eq!(parse_rfc3339("2025-01-02"), None);
+        // US DST: 2025 runs Mar 9 – Nov 2; midnight on the switch days is still the old regime.
+        assert!(
+            !us_dst_at_midnight("2025-03-09").unwrap() && us_dst_at_midnight("2025-03-10").unwrap()
+        );
+        assert!(
+            us_dst_at_midnight("2025-11-02").unwrap() && !us_dst_at_midnight("2025-11-03").unwrap()
+        );
+        assert!(
+            us_dst_at_midnight("2005-04-04").unwrap() && !us_dst_at_midnight("2005-10-31").unwrap()
+        );
+        // New York midnight on 2025-11-03 (EST) is 05:00Z; on 2025-07-01 (EDT) 04:00Z.
+        assert_eq!(
+            us_local_midnight("2025-11-03", 5).unwrap(),
+            parse_rfc3339("2025-11-03T05:00:00Z").unwrap()
+        );
+        assert_eq!(
+            us_local_midnight("2025-07-01", 5).unwrap(),
+            parse_rfc3339("2025-07-01T04:00:00Z").unwrap()
+        );
         assert_eq!(parse_rfc3339("2025-01-02T00:00:00"), None);
     }
 }

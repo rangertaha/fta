@@ -404,6 +404,25 @@ pub fn info() -> ProviderInfo {
     }
 }
 
+/// The UTC span one minute file covers, measured on real files (2025-11-03): US stocks run New
+/// York midnight to New York midnight (04:00–20:00 ET sessions cross midnight UTC), US indices
+/// Chicago midnight to Chicago midnight; crypto and forex are UTC days (`None`).
+pub fn session_span(ds: &Dataset, date: &str) -> Result<Option<(i64, i64)>> {
+    let zone = match (ds.asset, ds.interval) {
+        (Asset::Stocks, Interval::Minute) => 5,
+        (Asset::Indices, Interval::Minute) => 6,
+        _ => return Ok(None),
+    };
+    let next = {
+        let (y, m, d) = crate::provider::civil(crate::provider::days_from_civil(date)? + 1);
+        format!("{y:04}-{m:02}-{d:02}")
+    };
+    Ok(Some((
+        crate::provider::us_local_midnight(date, zone)?,
+        crate::provider::us_local_midnight(&next, zone)?,
+    )))
+}
+
 /// The Massive provider.
 pub struct Massive {
     files: FlatFiles,
@@ -444,20 +463,23 @@ impl HistoricalProvider for Massive {
     fn plan<'a>(&'a self, req: &'a PlanRequest) -> BoxFuture<'a, Result<Vec<Unit>>> {
         Box::pin(async move {
             let ds = dataset(req.dataset.name)?;
-            Ok(self
-                .files
+            self.files
                 .list(&ds, &req.from, &req.to)
                 .await?
                 .into_iter()
-                .map(|f| Unit {
-                    id: f.date.clone(),
-                    dates: vec![f.date],
-                    version: f.etag,
-                    complete: true,
-                    instruments: None,
-                    locator: f.key,
+                .map(|f| {
+                    let span = session_span(&ds, &f.date)?;
+                    Ok(Unit {
+                        id: f.date.clone(),
+                        dates: vec![f.date],
+                        version: f.etag,
+                        complete: true,
+                        instruments: None,
+                        locator: f.key,
+                        span,
+                    })
                 })
-                .collect())
+                .collect()
         })
     }
 
@@ -587,6 +609,7 @@ pub(crate) mod tests {
             complete: true,
             instruments: None,
             locator: String::new(),
+            span: None,
         };
         // Format-faithful sample (real header and number formats, invented values).
         let raw = Bytes::from(gz(
@@ -602,14 +625,21 @@ pub(crate) mod tests {
             crate::conformance::Report {
                 rows: 3,
                 instruments: 3,
-                saturated: 1
+                saturated: 1,
+                dropped: 0,
+                empty: 0
             }
         );
-        // The kit catches a broken mapping: a row outside the unit's date.
+        // Rows outside the unit's dates never reach the lake.
         let mut bad = out;
         let rows = bad.days.remove("2025-11-03").unwrap();
         bad.days.insert("2025-11-04".into(), rows);
-        assert!(crate::conformance::check(&ds, &unit, &bad).is_err());
+        let r = crate::conformance::check(&ds, &unit, &bad).unwrap();
+        assert_eq!(
+            (r.rows, r.dropped),
+            (0, 3),
+            "the contract drops rows outside the unit"
+        );
     }
 
     #[tokio::test]
@@ -665,10 +695,13 @@ mod live {
         let ff = FlatFiles::connect(DEFAULT_ENDPOINT, DEFAULT_BUCKET, Some(creds)).unwrap();
         for name in [
             "stocks-day",
+            "stocks-minute",
             "crypto-day",
             "crypto-minute",
             "forex-day",
+            "forex-minute",
             "indices-day",
+            "indices-minute",
         ] {
             let ds = dataset(name).unwrap();
             let files = ff.list(&ds, "2025-11-03", "2025-11-07").await.unwrap();
@@ -697,6 +730,69 @@ mod live {
             );
             assert!(p.rows.len() > 10, "{name}");
             assert_eq!(p.rejected, 0, "{name}: rows failed to parse or map");
+            // The whole canonical contract, on the real file, with its real session span.
+            let unit = Unit {
+                id: files[0].date.clone(),
+                dates: vec![files[0].date.clone()],
+                version: String::new(),
+                complete: true,
+                instruments: None,
+                locator: String::new(),
+                span: session_span(&ds, &files[0].date).unwrap(),
+            };
+            let info = info().dataset(name).unwrap();
+            let mut n = Normalized::default();
+            n.days.insert(files[0].date.clone(), p.rows.clone());
+            let report = crate::conformance::check(&info, &unit, &n).unwrap();
+            eprintln!(
+                "  {name}: contract ok, {} bars kept, {} empty (zero trades) dropped",
+                report.rows, report.empty
+            );
+            // Every real bar sits inside its session span and is aligned; the only drops allowed
+            // are the source's own duplicates (Massive's indices file repeats a few rows).
+            let (a, b) = crate::provider::unit_range_ns(&unit).unwrap();
+            let step = info.interval.duration().as_nanos();
+            let daily = info.interval == Interval::Day;
+            let outside = p
+                .rows
+                .iter()
+                .filter(|r| !daily && !(a..b).contains(&r.ts_event))
+                .count();
+            let misaligned = p
+                .rows
+                .iter()
+                .filter(|r| !daily && r.ts_event.rem_euclid(step) != 0)
+                .count();
+            assert_eq!(
+                (outside, misaligned),
+                (0, 0),
+                "{name}: bars outside the span or misaligned"
+            );
+            if report.dropped > 0 {
+                eprintln!(
+                    "  {name}: {} duplicate rows in the source file, one kept each",
+                    report.dropped
+                );
+            }
+            let (lo, hi) = (
+                p.rows.iter().map(|r| r.ts_event).min().unwrap(),
+                p.rows.iter().map(|r| r.ts_event).max().unwrap(),
+            );
+            eprintln!(
+                "  {name} span: {} .. {}",
+                crate::provider::utc_date(lo)
+                    + &format!(
+                        " {:02}:{:02}Z",
+                        lo / 3_600_000_000_000 % 24,
+                        lo / 60_000_000_000 % 60
+                    ),
+                crate::provider::utc_date(hi)
+                    + &format!(
+                        " {:02}:{:02}Z",
+                        hi / 3_600_000_000_000 % 24,
+                        hi / 60_000_000_000 % 60
+                    )
+            );
         }
     }
 }

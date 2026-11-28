@@ -121,6 +121,7 @@ pub fn plan(req: &PlanRequest) -> Result<Vec<Unit>> {
                     version: String::new(),
                     instruments: Some(BTreeSet::from([id.clone()])),
                     locator: format!("data/spot/monthly/klines/{sym}/{iv}/{sym}-{iv}-{month}.zip"),
+                    span: None,
                 });
                 while i < all.len() && all[i].starts_with(month) {
                     i += 1;
@@ -134,6 +135,7 @@ pub fn plan(req: &PlanRequest) -> Result<Vec<Unit>> {
                     complete: end + PUBLISH_DELAY <= req.now_ns,
                     instruments: Some(BTreeSet::from([id.clone()])),
                     locator: format!("data/spot/daily/klines/{sym}/{iv}/{sym}-{iv}-{d}.zip"),
+                    span: None,
                 });
                 i += 1;
             }
@@ -301,6 +303,7 @@ mod tests {
             complete: true,
             instruments: Some(BTreeSet::from(["BTC-USDT.BINANCE".parse().unwrap()])),
             locator: String::new(),
+            span: None,
         };
         // Real rows (2025: microseconds).
         let z = zip_of(

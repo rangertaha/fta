@@ -178,6 +178,30 @@ All three need no key, and their requests must name instruments.
 - **Not yet verified live, because they need the owner's keys**: Alpaca stocks and Databento. The parsers follow the documented formats, and ignored live tests are ready (`ALPACA_KEY_ID`/`ALPACA_SECRET_KEY`, `DATABENTO_API_KEY`).
 - **Sources for `US`**: Massive is preferred, then Alpaca, then Databento. Use `@alpaca` or `--source alpaca` to pick one explicitly.
 
+### 4.1.3 The canonical bar contract (what agents can rely on)
+Every provider's bars go through one function (`fta-data::sync::canonicalize`) before they are stored. The same rules hold whichever provider a bar came from:
+
+| Rule | Detail |
+|---|---|
+| **Identity** | `SYMBOL.VENUE`, with `BASE-QUOTE` for pairs (`BTC-USD.COINBASE`, `BTC-USDT.BINANCE`, `EUR-USD.FX`). Each venue is a real exchange or a named aggregate (`US` is the consolidated tape; `CRYPTO`, `FX` and `INDEX` are Massive's aggregates). A provider never relabels another venue's prices. |
+| **Units** | Prices and volumes are fixed-point int64 at scale 1e-9. Prices are in the quote currency and **unadjusted**. Volume is in **base units** (shares, coins, contracts). |
+| **Intraday time** (1m, 1h) | `ts_event` is the bar's **open time** in UTC nanoseconds, **aligned to the interval**. The partition `date` is the **UTC date of `ts_event`**. A US stock session (04:00–20:00 New York) that runs past midnight UTC is split across two dates, for every provider alike. |
+| **Daily time** (1d) | One bar per **session date**, with `ts_event` = **00:00 UTC of that date**, however the source labels it. Real labels differ: Massive and Alpaca stocks use New York midnight, Massive indices use Chicago midnight, and crypto and forex use UTC. |
+| **Gaps** | A bar exists **only if trades happened** in its interval. Zero-trade bars are dropped, and nothing is forward-filled. Real examples: Massive lists illiquid tickers with 0 trades, and 826 of Alpaca's 992 BTC/USD minutes on 2025-01-02 were quote-only bars with 0 trades. Keeping either would make one source look different from the others. |
+| **Uniqueness** | One bar per (instrument, interval, source, open time). Source duplicates are dropped, first one kept; Massive's indices file repeats a few rows. |
+| **Quality** | `quality` bit 1 (`VOLUME_SATURATED`): the volume exceeded the fixed-point range; prices are exact. |
+| **Sources** | Partitions are per source, so providers never overwrite each other. Reads use one source per series (`@source`, `--source`, or the venue's preferred one), so a series never mixes providers. |
+| **Writes** | Each unit declares its exact UTC span (`Unit::span`): a New York day for US stock minute files, a Chicago day for indices, UTC days otherwise. A write replaces exactly that span, never a neighbour's rows. |
+
+**Enforcement**:
+- the conformance kit applies the same function and then checks every rule;
+- a cross-provider test feeds one AAPL session in Massive, Alpaca and Databento formats and requires **identical** stored bars;
+- the live check ran on Massive's real files for all 8 datasets (about 10.3 million bars): every bar falls inside its session span and is aligned.
+
+**Agents see only canonical bars**, through `lake:` datasets in backtests and deployments, `fta data bars` / `query`, and MCP `data_read`.
+
+**Re-import note**: Massive minute data imported before this contract was partitioned by trading date. Run `fta data sync … --force` once to re-partition it.
+
 ### 4.1.2 Indicators (M3c)
 - **`fta-indicators`** (AGPL, domain layer, no dependencies) holds **307 indicators** in 11 groups (overlap, momentum, volatility, volume, statistic, cycle, candlestick, price, trend, operator, …), ported from the author's `massive-ta`.
   - Each indicator is a batch function over `f64` slices, plus a registry entry with its name, group, inputs, parameters with defaults, and outputs.

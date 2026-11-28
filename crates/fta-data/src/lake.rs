@@ -71,6 +71,9 @@ pub struct Replace<'a> {
     pub source: &'a str,
     /// Partition dates.
     pub dates: &'a [String],
+    /// Only rows whose `ts_event` falls in one of these `[start, end)` spans (empty: the whole
+    /// dates).
+    pub spans: &'a [(i64, i64)],
     /// Only these instruments' rows (`None`: the whole partitions).
     pub only: Option<&'a BTreeSet<InstrumentId>>,
 }
@@ -127,6 +130,14 @@ impl Lake {
             r.source,
             r.dates.join("', '")
         );
+        if !r.spans.is_empty() {
+            let any: Vec<String> = r
+                .spans
+                .iter()
+                .map(|(a, b)| format!("(ts_event >= {a} AND ts_event < {b})"))
+                .collect();
+            predicate.push_str(&format!(" AND ({})", any.join(" OR ")));
+        }
         if let Some(ids) = r.only {
             let list: Vec<String> = ids.iter().map(ToString::to_string).collect();
             ensure!(
@@ -407,6 +418,7 @@ mod tests {
                 venue: "US",
                 source,
                 dates: &dates,
+                spans: &[],
                 only,
             },
         )

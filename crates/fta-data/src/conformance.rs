@@ -5,38 +5,46 @@
 //! `normalize` is pure, so no network is needed.
 
 use crate::bars::{self, quality};
-use crate::provider::{DatasetInfo, Normalized, Unit, days_from_civil};
+use crate::provider::{DatasetInfo, Normalized, Unit, days_from_civil, unit_range_ns, utc_date};
 use anyhow::{Result, bail, ensure};
 use std::collections::HashSet;
 
 /// What [`check`] found (for assertions on counts).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    /// Rows checked.
+    /// Rows checked (after the canonical contract).
     pub rows: usize,
     /// Distinct instruments.
     pub instruments: usize,
     /// Rows flagged `VOLUME_SATURATED`.
     pub saturated: usize,
+    /// Rows the contract dropped as invalid (outside the unit, misaligned, duplicate).
+    pub dropped: u64,
+    /// Bars the contract dropped as empty (zero trades).
+    pub empty: u64,
 }
 
-/// How far a row's open time may sit from its partition date: providers that partition by
-/// trading date (US minute bars run past midnight UTC) get one day either side.
-const SLACK_DAYS: i64 = 1;
-
-/// Checks one unit's normalized output against the canonical rules.
+/// Checks one unit's normalized output: applies the canonical contract
+/// ([`crate::sync::canonicalize`], exactly what the engine stores) and verifies every rule on the
+/// result.
 pub fn check(dataset: &DatasetInfo, unit: &Unit, out: &Normalized) -> Result<Report> {
-    let mut report = Report::default();
+    const DAY: i64 = 86_400_000_000_000;
+    let copy = Normalized {
+        days: out.days.clone(),
+        rejected: 0,
+    };
+    let canonical = crate::sync::canonicalize(dataset, unit, copy)?;
+    let mut report = Report {
+        dropped: canonical.rejected,
+        empty: canonical.empty,
+        ..Report::default()
+    };
     let mut instruments = HashSet::new();
     let step = dataset.interval.duration().as_nanos();
-    for (date, rows) in &out.days {
-        ensure!(
-            unit.dates.contains(date),
-            "rows for {date} are outside unit {} ({:?})",
-            unit.id,
-            unit.dates
-        );
-        let day = days_from_civil(date)? * 86_400_000_000_000;
+    let (start, end) = unit_range_ns(unit)?;
+    let daily = dataset.interval == bars::Interval::Day;
+    for (date, rows) in &canonical.days {
+        let day = days_from_civil(date)? * DAY;
         let mut seen = HashSet::new();
         for r in rows {
             let id = r.instrument_id.to_string();
@@ -56,22 +64,34 @@ pub fn check(dataset: &DatasetInfo, unit: &Unit, out: &Normalized) -> Result<Rep
                 "{id}: duplicate bar at {}",
                 r.ts_event
             );
-            // Daily bars may be labelled at the session's local midnight; others align exactly.
-            if dataset.interval != bars::Interval::Day {
+            if daily {
+                ensure!(
+                    unit.dates.contains(date),
+                    "{id}: daily bar for {date} outside unit {}",
+                    unit.id
+                );
+                ensure!(
+                    r.ts_event == day,
+                    "{id}: daily bar not stamped at 00:00 UTC of {date}"
+                );
+            } else {
                 ensure!(
                     r.ts_event.rem_euclid(step) == 0,
                     "{id}: open time {} is not aligned to {}",
                     r.ts_event,
                     dataset.interval.name()
                 );
+                ensure!(
+                    (start..end).contains(&r.ts_event),
+                    "{id}: open time {} outside the unit's span",
+                    r.ts_event
+                );
+                ensure!(
+                    utc_date(r.ts_event) == *date,
+                    "{id}: partition {date} is not the UTC date of {}",
+                    r.ts_event
+                );
             }
-            let lo = day - SLACK_DAYS * 86_400_000_000_000;
-            let hi = day + (1 + SLACK_DAYS) * 86_400_000_000_000;
-            ensure!(
-                (lo..hi).contains(&r.ts_event),
-                "{id}: open time {} is far from partition date {date}",
-                r.ts_event
-            );
             ensure!(r.low <= r.high, "{id}: low {} > high {}", r.low, r.high);
             for (name, v) in [("open", r.open), ("close", r.close)] {
                 ensure!(
@@ -92,12 +112,11 @@ pub fn check(dataset: &DatasetInfo, unit: &Unit, out: &Normalized) -> Result<Rep
                 ensure!(r.volume >= 0, "{id}: negative volume");
             }
             if let Some(t) = r.trades {
-                ensure!(t >= 0, "{id}: negative trade count");
+                ensure!(t > 0, "{id}: an empty bar survived");
             }
             instruments.insert(id);
             report.rows += 1;
         }
-        // The batch builds with the canonical schema.
         let b = bars::to_batch(
             rows.clone(),
             dataset.interval,

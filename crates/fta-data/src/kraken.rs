@@ -158,6 +158,7 @@ impl HistoricalProvider for Kraken {
                         complete: true,
                         instruments: Some(BTreeSet::from([id.clone()])),
                         locator: format!("{}_{}.csv", pair(id), minutes(req.dataset.interval)),
+                        span: None,
                     })
                     .collect());
             }
@@ -455,6 +456,7 @@ mod tests {
             complete: true,
             instruments: Some(BTreeSet::from(["BTC-USD.KRAKEN".parse().unwrap()])),
             locator: "XBTUSD".into(),
+            span: None,
         }
     }
 
@@ -559,6 +561,7 @@ mod tests {
         let u = Unit {
             instruments: Some(BTreeSet::from([id.clone()])),
             locator: pair(&id),
+            span: None,
             ..unit(&["2023-03-01"])
         };
         let raw = k.fetch(&ds, &u).await.unwrap();
