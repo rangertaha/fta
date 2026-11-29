@@ -139,6 +139,9 @@ struct StoredRun {
     principal: String,
     #[serde(default)]
     sandboxed: bool,
+    /// SHA-256 of the bars used.
+    #[serde(default)]
+    dataset_hash: String,
 }
 
 impl StoredRun {
@@ -149,6 +152,7 @@ impl StoredRun {
             agent: self.agent.clone(),
             agent_hash: self.agent_hash.clone(),
             dataset: self.dataset.clone(),
+            dataset_hash: self.dataset_hash.clone(),
             params_json: self.params_json.clone(),
             fee_bps: self.fee_bps,
             slippage_bps: self.slippage_bps,
@@ -303,7 +307,9 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
             ));
         }
         let params_json = params.to_string();
-        let (dataset_name, bars) = crate::data::resolve(&self.data_dir, &r.dataset).await?;
+        let (dataset_name, bars) =
+            crate::data::resolve(&self.data_dir, self.kv.as_ref(), &r.dataset).await?;
+        let dataset_hash = fta_data::bars::hash_bars(&bars).to_string();
         let cfg = SimConfig {
             initial_cash: if r.initial_cash > 0 {
                 r.initial_cash
@@ -348,6 +354,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
             agent,
             agent_hash: agent_hash.to_string(),
             dataset: dataset_name,
+            dataset_hash: dataset_hash.clone(),
             params_json,
             fee_bps: cfg.fee_bps,
             slippage_bps: cfg.slippage_bps,

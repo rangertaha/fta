@@ -63,7 +63,7 @@ That separation is what makes it safe to give an AI broad autonomy (§14.1).
 |---|---|---|
 | Use the platform through tools | `fta mcp`: tools generated from the operation catalog, with **human-only operations never exposed** (enforced by a parity test) | ✅ built (M1e) |
 | Backtest a strategy quickly | `run_backtest` / `fta test`: the real agent binary over the host protocol, with a run manifest. 2 years of hourly bars take about **0.6 s** in a release build | ✅ built (M2a) |
-| Trust that a result is reproducible | Deterministic replay: the same binary, data, parameters and seed give identical results, and the manifest records the agent's hash | ✅ built (M2a) |
+| Trust that a result is reproducible | Deterministic replay: the same binary, data, parameters and seed give identical results. The manifest records the agent's hash and the **data hash**; pinned datasets (`fta data pin`, `--dataset dataset:<name>@n`) read a frozen Delta version | ✅ built |
 | Compare variants | `run_read`, `fta runs diff`: parameter and metric deltas | ✅ built (M2a) |
 | Avoid look-ahead bugs | Fills at the next bar's open; data access bounded by the simulated clock; labels only in training mode | ✅ fills (M2a); clock-bounded data in M3 |
 | Stay within its context window | Bounded, structured results (`structuredContent`), summaries first, pagination cursors | ✅ built; explain tools in M4 |

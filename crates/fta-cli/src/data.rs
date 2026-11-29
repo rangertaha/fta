@@ -81,6 +81,19 @@ pub enum DataCmd {
         #[arg(long)]
         group: Option<String>,
     },
+    /// Pin a lake selection as a named, versioned dataset (reproducible backtests:
+    /// `fta test … --dataset dataset:<name>`). Pinning again with new data makes the next number.
+    Pin {
+        /// Dataset name.
+        name: String,
+        /// lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>[@source]
+        spec: String,
+    },
+    /// Pinned datasets, newest number first.
+    Datasets {
+        /// Only this name.
+        name: Option<String>,
+    },
     /// Read-only SQL over the lake: tables `bars` (fixed-point) and `ohlcv` (floats); indicators are
     /// window functions, e.g. `rsi(close, 14) OVER (PARTITION BY instrument_id ORDER BY ts_event)`.
     Query {
@@ -123,6 +136,15 @@ pub fn bars_json(instrument: &str, interval: &str, r: &pb::BarsResponse) -> Valu
             "close": d(b.close), "volume": fta_core::Qty::from_raw(b.volume).to_string(),
             "indicators": r.columns.iter().zip(&b.values).map(|(c, v)| (c.clone(), if v.is_finite() { json!(v) } else { Value::Null })).collect::<serde_json::Map<_, _>>(),
         })).collect::<Vec<_>>(),
+    })
+}
+
+/// A pinned dataset as JSON.
+pub fn pinned_json(d: &pb::PinnedDataset) -> Value {
+    json!({
+        "dataset": format!("dataset:{}@{}", d.name, d.number), "name": d.name, "number": d.number, "spec": d.spec,
+        "source": d.source, "lake_version": d.lake_version, "bars": d.bars, "hash": d.hash,
+        "created_by": d.created_by, "unchanged": d.unchanged,
     })
 }
 
@@ -487,6 +509,68 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
                     "\n{} indicators. Use: fta data bars AAPL.US 1d --ind rsi:14 --ind bbands:20:2:2",
                     list.len()
                 );
+            }
+        }
+        DataCmd::Pin { name, spec } => {
+            let d = c
+                .create_dataset(pb::CreateDatasetRequest { name, spec })
+                .await
+                .map_err(status_err)?
+                .into_inner();
+            if t.json {
+                println!("{}", pinned_json(&d));
+            } else if d.unchanged {
+                println!(
+                    "dataset:{}@{} already holds exactly this data ({})",
+                    d.name,
+                    d.number,
+                    &d.hash[..12]
+                );
+            } else {
+                println!(
+                    "pinned dataset:{}@{}: {} bars from {} at lake version {} ({})",
+                    d.name,
+                    d.number,
+                    d.bars,
+                    d.source,
+                    d.lake_version,
+                    &d.hash[..12]
+                );
+                println!(
+                    "  fta test <agent> --dataset dataset:{}@{}",
+                    d.name, d.number
+                );
+            }
+        }
+        DataCmd::Datasets { name } => {
+            let ds = c
+                .datasets(pb::DatasetsRequest {
+                    name: name.unwrap_or_default(),
+                })
+                .await
+                .map_err(status_err)?
+                .into_inner()
+                .datasets;
+            if t.json {
+                println!(
+                    "{}",
+                    json!({ "datasets": ds.iter().map(pinned_json).collect::<Vec<_>>() })
+                );
+            } else if ds.is_empty() {
+                println!("no pinned datasets (fta data pin <name> lake:…)");
+            } else {
+                for d in &ds {
+                    println!(
+                        "dataset:{}@{:<4} {:>8} bars  {:<10} v{:<5} {}  {}",
+                        d.name,
+                        d.number,
+                        d.bars,
+                        d.source,
+                        d.lake_version,
+                        &d.hash[..12],
+                        d.spec
+                    );
+                }
             }
         }
         DataCmd::Query { sql, limit } => {

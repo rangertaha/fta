@@ -19,6 +19,43 @@ service DataService {
   rpc Indicators(IndicatorsRequest) returns (IndicatorsResponse);
   // A read-only SQL query over the lake (tables bars and ohlcv; indicators as window functions).
   rpc Query(QueryRequest) returns (QueryResponse);
+  // Pins a lake selection as a named, versioned dataset (Delta version + content hash).
+  rpc CreateDataset(CreateDatasetRequest) returns (PinnedDataset);
+  // Pinned datasets, newest version first.
+  rpc Datasets(DatasetsRequest) returns (DatasetsResponse);
+}
+
+message CreateDatasetRequest {
+  // lowercase letters, digits, '-'.
+  string name = 1;
+  // A lake selection: lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>[@source].
+  string spec = 2;
+}
+
+message PinnedDataset {
+  string name = 1;
+  // 1, 2, …: a new pin of the same name gets the next number.
+  uint32 number = 2;
+  string spec = 3;
+  // The source read (resolved when the spec didn't name one).
+  string source = 4;
+  // The md.bars Delta version it reads.
+  uint64 lake_version = 5;
+  uint64 bars = 6;
+  // SHA-256 of the bars (fta_data::bars::hash_bars).
+  string hash = 7;
+  string created_by = 8;
+  int64 created_at_ns = 9;
+  // The previous pin of this name had identical bars (no new number was made).
+  bool unchanged = 10;
+}
+
+message DatasetsRequest {
+  string name = 1;
+}
+
+message DatasetsResponse {
+  repeated PinnedDataset datasets = 1;
 }
 
 message ProvidersRequest {}
