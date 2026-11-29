@@ -202,6 +202,18 @@ Every provider's bars go through one function (`fta-data::sync::canonicalize`) b
 
 **Re-import note**: Massive minute data imported before this contract was partitioned by trading date. Run `fta data sync … --force` once to re-partition it.
 
+### 4.1.4 Pinned datasets (built)
+- **Pin**: `fta data pin <name> lake:<SYMBOL.VENUE>:<interval>:<from>..<to>[@source]` (or MCP `data_sync` with `pin`) freezes a selection. It records:
+  - the `md.bars` **Delta version**;
+  - the source it read;
+  - the bar count;
+  - the **SHA-256 of the bars** (`fta_data::bars::hash_bars`).
+- **Numbering**: pinning the same name again with different data creates `@2`, `@3`, …; with identical data it changes nothing.
+- **Use**: `--dataset dataset:<name>[@n]` (latest if no `n`) reads the pinned version through **Delta time travel** and refuses to run if the hash no longer matches. Re-syncs, corrected files and new providers never change a pinned dataset.
+- **Every run** records `dataset_hash`, so two runs used the same data exactly when their hashes are equal (`fta runs diff` shows "same data" / "DIFFERENT data").
+- **Tested**: Massive "republishes" corrected files; `lake:` reads the new data, while `dataset:aapl-1d@1` reproduces the earlier run's metrics exactly.
+- **Not yet** (§4.2): splits with a locked holdout, quality thresholds, and publishing datasets to other servers. Lake `VACUUM` must keep the files of pinned versions; no vacuum runs yet.
+
 ### 4.1.2 Indicators (M3c)
 - **`fta-indicators`** (AGPL, domain layer, no dependencies) holds **307 indicators** in 11 groups (overlap, momentum, volatility, volume, statistic, cycle, candlestick, price, trend, operator, …), ported from the author's `massive-ta`.
   - Each indicator is a batch function over `f64` slices, plus a registry entry with its name, group, inputs, parameters with defaults, and outputs.

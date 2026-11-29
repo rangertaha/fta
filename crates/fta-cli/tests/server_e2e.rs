@@ -1196,6 +1196,10 @@ fn supervised_deployment_restarts_and_survives_server_restart() {
 
 /// Writes a Massive-shaped flat-files mirror: `days` of stocks-day files for AAPL and MSFT.
 fn massive_mirror(dir: &Path, days: usize) -> (String, String) {
+    massive_mirror_with(dir, days, 1.0)
+}
+
+fn massive_mirror_with(dir: &Path, days: usize, scale: f64) -> (String, String) {
     use std::io::Write;
     let day0 = 1_704_153_600i64; // 2024-01-02 00:00 UTC
     let mut price = 100.0f64;
@@ -1211,6 +1215,7 @@ fn massive_mirror(dir: &Path, days: usize) -> (String, String) {
         };
         // A deterministic wave with drift, so a trend follower trades.
         price *= 1.0 + 0.02 * ((i as f64) / 9.0).sin() + 0.001;
+        let price = price * scale;
         let p = dir.join(format!(
             "us_stocks_sip/day_aggs_v1/{}/{}",
             &date[..4],
@@ -1421,6 +1426,81 @@ fn massive_backfill_then_backtest_on_lake_data() {
     assert_eq!(r["dataset"], dataset);
     assert!(r["metrics"]["fills"].as_u64().unwrap() > 0, "{r}");
 
+    // Pin the selection: a reproducible dataset that survives re-syncs.
+    let pin = |tmp: &Path| {
+        let o = fta(tmp, &ftad, &["--json", "data", "pin", "aapl-1d", &dataset]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_str::<serde_json::Value>(stdout(&o).trim()).unwrap()
+    };
+    let p1 = pin(tmp.path());
+    assert_eq!(
+        (
+            p1["dataset"].as_str(),
+            p1["bars"].as_u64(),
+            p1["source"].as_str()
+        ),
+        (Some("dataset:aapl-1d@1"), Some(200), Some("massive"))
+    );
+    assert_eq!(
+        pin(tmp.path())["unchanged"],
+        true,
+        "same data: no new number"
+    );
+    let run = |ds: &str| {
+        let o = fta(
+            tmp.path(),
+            &ftad,
+            &[
+                "--json",
+                "test",
+                agent.to_str().unwrap(),
+                "--dataset",
+                ds,
+                "-p",
+                "fast=5",
+                "-p",
+                "slow=20",
+            ],
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_str::<serde_json::Value>(stdout(&o).trim()).unwrap()
+    };
+    let before = run("dataset:aapl-1d@1");
+    assert_eq!(before["dataset"], "dataset:aapl-1d@1");
+    assert_eq!(before["dataset_hash"], p1["hash"]);
+    assert_eq!(
+        before["dataset_hash"], r["dataset_hash"],
+        "the same bars as the lake: run"
+    );
+    // Massive republishes a corrected file: the lake changes, the pinned dataset doesn't.
+    let (_, _) = massive_mirror_with(&bucket, 200, 1.5);
+    let j = sync(&[]);
+    assert!(j["files_done"].as_u64().unwrap() >= 1, "{j}");
+    let after_lake = run(&dataset);
+    assert_ne!(
+        after_lake["dataset_hash"], before["dataset_hash"],
+        "lake: now reads the corrected data"
+    );
+    let after_pin = run("dataset:aapl-1d@1");
+    assert_eq!(
+        after_pin["dataset_hash"], before["dataset_hash"],
+        "the pin still reads the old version"
+    );
+    assert_eq!(
+        after_pin["metrics"], before["metrics"],
+        "and reproduces the run exactly"
+    );
+    let p2 = pin(tmp.path());
+    assert_eq!(p2["dataset"], "dataset:aapl-1d@2");
+    let ls = fta(tmp.path(), &ftad, &["--json", "data", "datasets"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(stdout(&ls).trim()).unwrap()["datasets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
     // An empty range is a clear error.
     let none = fta(
         tmp.path(),
@@ -1429,7 +1509,7 @@ fn massive_backfill_then_backtest_on_lake_data() {
             "test",
             agent.to_str().unwrap(),
             "--dataset",
-            "lake:MSFT.US:1d:2024-01-01..2024-12-31",
+            "lake:NOPE.US:1d:2024-01-01..2024-12-31",
         ],
     );
     assert!(!none.status.success());

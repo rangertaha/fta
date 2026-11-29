@@ -227,6 +227,28 @@ pub fn fixed_saturating(s: &str) -> Option<(i64, bool)> {
         .then_some((if f < 0.0 { i64::MIN } else { i64::MAX }, true))
 }
 
+/// The content hash of a bar series: SHA-256 over every bar's canonical fields in order
+/// (instrument, open time, interval, OHLC, volume). Equal hashes mean identical data.
+pub fn hash_bars(bars: &[Bar]) -> fta_core::ContentHash {
+    let mut buf = Vec::with_capacity(bars.len() * 64);
+    for b in bars {
+        buf.extend_from_slice(b.instrument_id.to_string().as_bytes());
+        buf.push(0);
+        for v in [
+            b.ts_event.raw(),
+            b.interval.as_nanos(),
+            b.open.raw(),
+            b.high.raw(),
+            b.low.raw(),
+            b.close.raw(),
+            b.volume.raw(),
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    fta_core::ContentHash::of(&buf)
+}
+
 /// Parses a decimal string to fixed-point (scale 1e-9). Exact for ordinary decimals; values with
 /// an exponent or more than 9 decimals are rounded through `f64`.
 pub fn fixed(s: &str) -> Option<i64> {

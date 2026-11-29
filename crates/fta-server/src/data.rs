@@ -100,8 +100,120 @@ pub fn parse_lake_dataset(spec: &str) -> Result<LakeDataset, Status> {
     })
 }
 
-/// Resolves a dataset name to bars: synthetic sets, or `lake:…` from this server's lake.
-pub async fn resolve(data_dir: &Path, name: &str) -> Result<(String, Vec<fta_core::Bar>), Status> {
+const DATASET: &str = "dataset/";
+
+/// A pinned dataset (`docs/design/03-data.md` §4.2): a lake selection frozen at a Delta version,
+/// with the content hash of its bars.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Pin {
+    name: String,
+    number: u32,
+    spec: String,
+    source: String,
+    lake_version: u64,
+    bars: u64,
+    hash: String,
+    created_by: String,
+    created_at_ns: i64,
+}
+
+impl Pin {
+    fn pb(&self, unchanged: bool) -> pb::PinnedDataset {
+        pb::PinnedDataset {
+            name: self.name.clone(),
+            number: self.number,
+            spec: self.spec.clone(),
+            source: self.source.clone(),
+            lake_version: self.lake_version,
+            bars: self.bars,
+            hash: self.hash.clone(),
+            created_by: self.created_by.clone(),
+            created_at_ns: self.created_at_ns,
+            unchanged,
+        }
+    }
+}
+
+fn pin_key(name: &str, number: u32) -> String {
+    format!("{DATASET}{name}/{number:06}")
+}
+
+async fn pins<K: KvStore>(kv: &K, name: &str) -> Result<Vec<Pin>, Status> {
+    let prefix = if name.is_empty() {
+        DATASET.to_owned()
+    } else {
+        format!("{DATASET}{name}/")
+    };
+    let mut out: Vec<Pin> = kv
+        .scan_prefix(prefix.as_bytes())
+        .await
+        .map_err(store_err)?
+        .into_iter()
+        .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then(b.number.cmp(&a.number)));
+    Ok(out)
+}
+
+fn valid_dataset_name(n: &str) -> bool {
+    let mut b = n.bytes();
+    matches!(b.next(), Some(b'a'..=b'z'))
+        && n.len() <= 60
+        && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// Resolves a dataset name to bars: synthetic sets, `lake:…` (the lake now), or
+/// `dataset:<name>[@n]` (a pinned dataset, read at its Delta version and checked against its
+/// hash). Returns the fully qualified name (`dataset:btc-1d@2`) for run manifests.
+pub async fn resolve<K: KvStore>(
+    data_dir: &Path,
+    kv: &K,
+    name: &str,
+) -> Result<(String, Vec<fta_core::Bar>), Status> {
+    if let Some(rest) = name.strip_prefix("dataset:") {
+        let (n, number) = match rest.split_once('@') {
+            Some((n, v)) => (
+                n,
+                Some(v.parse::<u32>().map_err(|_| {
+                    Status::invalid_argument(format!("bad dataset version in {name:?}"))
+                })?),
+            ),
+            None => (rest, None),
+        };
+        let pin = pins(kv, n)
+            .await?
+            .into_iter()
+            .find(|p| number.is_none_or(|x| p.number == x))
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "no pinned dataset {rest} (fta data datasets lists them)"
+                ))
+            })?;
+        let d = parse_lake_dataset(&pin.spec)?;
+        let bars = Lake::new(data_dir.join("lake"))
+            .bars_at(
+                &d.instrument,
+                d.interval,
+                &d.from,
+                &d.to,
+                &pin.source,
+                Some(pin.lake_version),
+            )
+            .await
+            .map_err(|e| {
+                Status::failed_precondition(format!(
+                    "reading dataset {}@{}: {e:#}",
+                    pin.name, pin.number
+                ))
+            })?;
+        if fta_data::bars::hash_bars(&bars).to_string() != pin.hash {
+            return Err(Status::data_loss(format!(
+                "dataset {}@{} no longer matches its hash (was the lake rewritten or vacuumed?)",
+                pin.name, pin.number
+            )));
+        }
+        return Ok((format!("dataset:{}@{}", pin.name, pin.number), bars));
+    }
     if !name.starts_with("lake:") {
         return crate::runs::dataset(name);
     }
@@ -779,6 +891,118 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
             rows_json,
             total,
         }))
+    }
+
+    async fn create_dataset(
+        &self,
+        req: Request<pb::CreateDatasetRequest>,
+    ) -> Result<Response<pb::PinnedDataset>, Status> {
+        let d = &self.0;
+        let (p, _) = d.id.authorize(&req, Op::DataSync).await?;
+        let r = req.into_inner();
+        let result = async {
+            if !valid_dataset_name(&r.name) {
+                return Err(Status::invalid_argument(
+                    "dataset names use lowercase letters, digits and '-', starting with a letter",
+                ));
+            }
+            let spec = parse_lake_dataset(&r.spec)?;
+            let version = d
+                .lake
+                .version()
+                .await
+                .map_err(|e| Status::internal(format!("{e:#}")))?
+                .ok_or_else(|| {
+                    Status::failed_precondition("the lake is empty (fta data sync …)")
+                })?;
+            let source = d
+                .lake
+                .pick_source(
+                    &spec.instrument,
+                    spec.interval,
+                    &spec.from,
+                    &spec.to,
+                    spec.source.as_deref(),
+                )
+                .await
+                .map_err(|e| Status::failed_precondition(format!("{e:#}")))?
+                .ok_or_else(|| {
+                    Status::failed_precondition(format!(
+                        "the lake has no {} bars for {} in that range",
+                        spec.interval.name(),
+                        spec.instrument
+                    ))
+                })?;
+            let bars = d
+                .lake
+                .bars_at(
+                    &spec.instrument,
+                    spec.interval,
+                    &spec.from,
+                    &spec.to,
+                    &source,
+                    Some(version),
+                )
+                .await
+                .map_err(|e| Status::internal(format!("{e:#}")))?;
+            if bars.is_empty() {
+                return Err(Status::failed_precondition("that selection has no bars"));
+            }
+            let hash = fta_data::bars::hash_bars(&bars).to_string();
+            let previous = pins(d.kv.as_ref(), &r.name).await?.into_iter().next();
+            if let Some(prev) = &previous
+                && prev.hash == hash
+                && prev.spec == r.spec
+            {
+                return Ok(prev.pb(true));
+            }
+            let pin = Pin {
+                name: r.name.clone(),
+                number: previous.map_or(1, |p| p.number + 1),
+                spec: r.spec.clone(),
+                source,
+                lake_version: version,
+                bars: bars.len() as u64,
+                hash,
+                created_by: p.name.clone(),
+                created_at_ns: d.id.now().raw(),
+            };
+            d.kv.put(
+                pin_key(&pin.name, pin.number).as_bytes(),
+                &serde_json::to_vec(&pin).map_err(store_err)?,
+            )
+            .await
+            .map_err(store_err)?;
+            Ok(pin.pb(false))
+        }
+        .await;
+        let (o, det) = match &result {
+            Ok(x) => (
+                Outcome::Allowed,
+                format!("dataset {}@{} {}", x.name, x.number, &x.hash[..12]),
+            ),
+            Err(s) => (
+                Outcome::Failed,
+                format!("dataset {}: {}", r.name, s.message()),
+            ),
+        };
+        d.id.record(&p.name, "data.dataset", o, &det).await?;
+        result.map(Response::new)
+    }
+
+    async fn datasets(
+        &self,
+        req: Request<pb::DatasetsRequest>,
+    ) -> Result<Response<pb::DatasetsResponse>, Status> {
+        let d = &self.0;
+        d.id.authorize(&req, Op::DataRead).await?;
+        let name = req.into_inner().name;
+        let datasets = pins(d.kv.as_ref(), &name)
+            .await?
+            .iter()
+            .map(|p| p.pb(false))
+            .collect();
+        Ok(Response::new(pb::DatasetsResponse { datasets }))
     }
 }
 

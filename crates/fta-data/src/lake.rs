@@ -94,16 +94,26 @@ impl Lake {
             .map_err(|()| anyhow::anyhow!("lake path {} is not absolute", dir.display()))
     }
 
-    async fn open_bars(&self) -> Result<Option<DeltaTable>> {
+    async fn open_bars(&self, version: Option<u64>) -> Result<Option<DeltaTable>> {
         let dir = self.bars_path();
         if !dir.join("_delta_log").is_dir() {
             return Ok(None);
         }
-        Ok(Some(
-            deltalake::open_table(Self::url(&dir)?)
+        let url = Self::url(&dir)?;
+        let table = match version {
+            Some(v) => deltalake::open_table_with_version(url, v)
+                .await
+                .with_context(|| format!("opening md.bars at version {v}"))?,
+            None => deltalake::open_table(url)
                 .await
                 .context("opening md.bars")?,
-        ))
+        };
+        Ok(Some(table))
+    }
+
+    /// The current version of `md.bars` (`None` while empty). Datasets pin it.
+    pub async fn version(&self) -> Result<Option<u64>> {
+        Ok(self.open_bars(None).await?.and_then(|t| t.version()))
     }
 
     /// Replaces `r` with `batches` in **one commit**. `batches` must hold only rows inside `r`.
@@ -164,7 +174,12 @@ impl Lake {
     /// A DataFusion session with `bars` and every indicator function registered (`None` while
     /// the lake is empty).
     pub async fn session(&self) -> Result<Option<SessionContext>> {
-        let Some(table) = self.open_bars().await? else {
+        self.session_at(None).await
+    }
+
+    /// Like [`Lake::session`], reading `md.bars` as of `version` (Delta time travel).
+    pub async fn session_at(&self, version: Option<u64>) -> Result<Option<SessionContext>> {
+        let Some(table) = self.open_bars(version).await? else {
             return Ok(None);
         };
         let ctx = SessionContext::new();
@@ -265,13 +280,30 @@ impl Lake {
         else {
             return Ok(Vec::new());
         };
-        let Some(ctx) = self.session().await? else {
+        self.bars_at(instrument, interval, from, to, &source, None)
+            .await
+    }
+
+    /// Bars of one instrument, interval and source, as of `version` of `md.bars` (`None`: now).
+    pub async fn bars_at(
+        &self,
+        instrument: &InstrumentId,
+        interval: Interval,
+        from: &str,
+        to: &str,
+        source: &str,
+        version: Option<u64>,
+    ) -> Result<Vec<Bar>> {
+        let Some(ctx) = self.session_at(version).await? else {
             return Ok(Vec::new());
         };
         let df = ctx
             .table("bars")
             .await?
-            .filter(Self::range(instrument, interval, from, to).and(col("source").eq(lit(source))))?
+            .filter(
+                Self::range(instrument, interval, from, to)
+                    .and(col("source").eq(lit(source.to_owned()))),
+            )?
             .select_columns(&[
                 "instrument_id",
                 "ts_event",

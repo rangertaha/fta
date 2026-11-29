@@ -159,7 +159,9 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "to": { "type": "string", "description": "YYYY-MM-DD (default today)" },
                 "instruments": { "type": "array", "items": { "type": "string" }, "description": "SYMBOL.VENUE, e.g. AAPL.US, BTC-USD.CRYPTO, EUR-USD.FX, SPX.INDEX; omit for all." },
                 "force": { "type": "boolean", "default": false },
-                "cancel": { "type": "string", "description": "A job id to cancel." } },
+                "cancel": { "type": "string", "description": "A job id to cancel." },
+                "pin": { "type": "object", "description": "Instead of syncing: pin a lake selection as a reproducible dataset, {\"name\": \"btc-1d\", \"spec\": \"lake:BTC-USD.COINBASE:1d:2024-01-01..2024-12-31\"}; backtest it as dataset:<name>[@n].",
+                    "properties": { "name": { "type": "string" }, "spec": { "type": "string" } }, "required": ["name", "spec"] } },
                 "additionalProperties": false }),
         ),
         Op::DataRead => (
@@ -174,6 +176,7 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100 },
                 "source": { "type": "string", "description": "A specific provider; default: the venue's preferred one." },
                 "indicators": { "type": "array", "items": { "type": "string" }, "description": "Indicator columns on bars, e.g. [\"rsi:14\", \"bbands:20:2:2\", \"macd\"]; causal values." },
+                "datasets": { "type": "boolean", "description": "List pinned datasets." },
                 "catalog": { "type": "boolean", "description": "List the indicator catalog (307 indicators) instead; filter with search/group." },
                 "search": { "type": "string" },
                 "group": { "type": "string" },
@@ -482,6 +485,18 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
             serde_json::from_str(&r.result_json).unwrap_or(Value::String(r.result_json))
         }
         Op::DataSync => {
+            if let Some(pin) = args.get("pin") {
+                let d = c
+                    .data
+                    .create_dataset(pb::CreateDatasetRequest {
+                        name: str_arg(pin, "name").ok_or("pin needs name")?.to_owned(),
+                        spec: str_arg(pin, "spec").ok_or("pin needs spec")?.to_owned(),
+                    })
+                    .await
+                    .map_err(e)?
+                    .into_inner();
+                return Ok(crate::data::pinned_json(&d));
+            }
             if let Some(id) = str_arg(args, "cancel") {
                 let j = c
                     .data
@@ -533,6 +548,24 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                     .jobs;
                 return Ok(
                     json!({ "jobs": jobs.iter().map(crate::data::job_json).collect::<Vec<_>>() }),
+                );
+            }
+            if args
+                .get("datasets")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let ds = c
+                    .data
+                    .datasets(pb::DatasetsRequest {
+                        name: String::new(),
+                    })
+                    .await
+                    .map_err(e)?
+                    .into_inner()
+                    .datasets;
+                return Ok(
+                    json!({ "datasets": ds.iter().map(crate::data::pinned_json).collect::<Vec<_>>() }),
                 );
             }
             if args

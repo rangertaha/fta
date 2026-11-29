@@ -15,7 +15,8 @@ use std::process::ExitCode;
 pub struct TestArgs {
     /// The agent: a binary (e.g. target/debug/ref-trend), or a published `name@version` / `name`.
     pub agent: PathBuf,
-    /// Dataset: "dev" (bundled synthetic BTC-USD, 2 years hourly) or "synthetic:seed=N,bars=N".
+    /// Dataset: "dev" (bundled synthetic BTC-USD, 2 years hourly), "synthetic:seed=N,bars=N",
+    /// "lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>[@source]", or a pinned "dataset:<name>[@n]".
     #[arg(long, default_value = "dev")]
     pub dataset: String,
     /// A parameter, `name=value` (repeatable); numbers are passed as numbers.
@@ -72,7 +73,7 @@ pub fn parse_params(params: &[String]) -> Result<Value> {
 pub fn report_json(r: &pb::RunReport) -> Value {
     let m = r.metrics.unwrap_or_default();
     json!({
-        "run_id": r.run_id, "kind": r.kind, "agent": r.agent, "agent_hash": r.agent_hash,
+        "run_id": r.run_id, "kind": r.kind, "agent": r.agent, "agent_hash": r.agent_hash, "dataset_hash": r.dataset_hash,
         "dataset": r.dataset, "params": serde_json::from_str::<Value>(&r.params_json).unwrap_or(Value::Null),
         "fee_bps": r.fee_bps, "slippage_bps": r.slippage_bps, "principal": r.principal,
         "started_at_ns": r.started_at_ns, "duration_ms": r.duration_ns / 1_000_000, "sandboxed": r.sandboxed,
@@ -119,6 +120,12 @@ fn print_report(r: &pb::RunReport) {
         "  agent hash  {}",
         &r.agent_hash[..16.min(r.agent_hash.len())]
     );
+    if !r.dataset_hash.is_empty() {
+        println!(
+            "  data hash   {}",
+            &r.dataset_hash[..16.min(r.dataset_hash.len())]
+        );
+    }
     println!(
         "  sandbox     {}",
         if r.sandboxed {
@@ -270,7 +277,15 @@ pub async fn runs(cmd: RunsCmd, t: &Target) -> Result<ExitCode> {
                 "{:<14} {:>22} {:>22}   ({same_agent})",
                 "agent", ra.agent, rb.agent
             );
-            println!("{:<14} {:>22} {:>22}", "dataset", ra.dataset, rb.dataset);
+            let same_data = if ra.dataset_hash == rb.dataset_hash {
+                "same data"
+            } else {
+                "DIFFERENT data"
+            };
+            println!(
+                "{:<14} {:>22} {:>22}   ({same_data})",
+                "dataset", ra.dataset, rb.dataset
+            );
             println!(
                 "{:<14} {:>22} {:>22}",
                 "costs (bps)",
