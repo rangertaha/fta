@@ -150,13 +150,15 @@ pub enum Op {
     AgentPublish,
     /// Read the registry.
     AgentRead,
+    /// Add or remove one's own publisher keys.
+    PublisherManage,
 }
 
 const ANY: &[Role] = &Role::ALL;
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::WhoAmI,
         Self::ServerStatus,
         Self::ServerShutdown,
@@ -188,6 +190,7 @@ impl Op {
         Self::DataRead,
         Self::AgentPublish,
         Self::AgentRead,
+        Self::PublisherManage,
     ];
 
     /// Stable name used in the audit log, e.g. `principal.add`.
@@ -224,6 +227,7 @@ impl Op {
             Self::DataRead => "data.read",
             Self::AgentPublish => "agent.publish",
             Self::AgentRead => "agent.read",
+            Self::PublisherManage => "publisher.manage",
         }
     }
 
@@ -237,6 +241,7 @@ impl Op {
             Self::DataRead => ANY,
             Self::AgentRead => ANY,
             Self::AgentPublish => &[Role::Developer],
+            Self::PublisherManage => &[Role::Developer],
             Self::DataSync => &[Role::Developer, Role::Operator],
             Self::DeployManage => &[Role::Trader, Role::Operator],
             Self::AgentCall => &[Role::Developer, Role::Trader, Role::Operator],

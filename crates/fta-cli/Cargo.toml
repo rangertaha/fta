@@ -15,6 +15,7 @@ name = "fta"
 path = "src/main.rs"
 
 [dependencies]
+ring.workspace = true
 tokio-stream.workspace = true
 toml.workspace = true
 anyhow.workspace = true

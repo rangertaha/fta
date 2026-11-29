@@ -89,6 +89,22 @@ mod serde_impls {
     }
 }
 
+/// The bytes a publisher signs for an agent version: domain-separated, so a signature can't be
+/// replayed for anything else, and binding the name, version, binary and manifest together.
+pub fn agent_signing_payload(
+    name: &str,
+    version: &str,
+    binary: &ContentHash,
+    manifest: &ContentHash,
+) -> Vec<u8> {
+    format!("fta-agent-publish-v1\0{name}\0{version}\0{binary}\0{manifest}").into_bytes()
+}
+
+/// A public key's fingerprint: the first 16 hex digits of its SHA-256.
+pub fn key_fingerprint(public_key: &[u8]) -> String {
+    ContentHash::of(public_key).to_string()[..16].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

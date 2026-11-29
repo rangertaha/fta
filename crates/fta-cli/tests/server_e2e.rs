@@ -31,6 +31,7 @@ fn fta(tmp: &Path, ftad: &Path, args: &[&str]) -> Output {
         .env("FTA_INSTANCE", "e2e")
         .env("FTA_DATA_DIR", tmp.join("data"))
         .env("FTA_SOCKET", tmp.join("ftad.sock"))
+        .env("FTA_CONFIG_DIR", tmp.join("config"))
         .env("FTA_FTAD_BIN", ftad)
         .env("FTA_LOG", "info")
         .output()
@@ -102,6 +103,7 @@ fn fta_as(tmp: &Path, ftad: &Path, token: &str, args: &[&str]) -> Output {
         .env("FTA_INSTANCE", "e2e")
         .env("FTA_DATA_DIR", tmp.join("data"))
         .env("FTA_SOCKET", tmp.join("ftad.sock"))
+        .env("FTA_CONFIG_DIR", tmp.join("config"))
         .env("FTA_FTAD_BIN", ftad)
         .env("FTA_TOKEN", token)
         .output()
@@ -190,6 +192,7 @@ fn fta_stdin(tmp: &Path, ftad: &Path, input: &str, args: &[&str]) -> Output {
         .env("FTA_INSTANCE", "e2e")
         .env("FTA_DATA_DIR", tmp.join("data"))
         .env("FTA_SOCKET", tmp.join("ftad.sock"))
+        .env("FTA_CONFIG_DIR", tmp.join("config"))
         .env("FTA_FTAD_BIN", ftad)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -349,6 +352,7 @@ fn fta_env(tmp: &Path, ftad: &Path, input: &str, envs: &[(&str, &str)], args: &[
         .env("FTA_INSTANCE", "e2e")
         .env("FTA_DATA_DIR", tmp.join("data"))
         .env("FTA_SOCKET", tmp.join("ftad.sock"))
+        .env("FTA_CONFIG_DIR", tmp.join("config"))
         .env("FTA_FTAD_BIN", ftad)
         .env_remove("FTA_OTP")
         .stdin(std::process::Stdio::piped())
@@ -1648,10 +1652,65 @@ fn publish_then_backtest_and_deploy_by_reference() {
             .success()
     );
 
-    let audit = stdout(&fta(tmp.path(), &ftad, &["audit", "ls", "-n", "100"]));
+    // Signatures: the first publish created this principal's key (0600, in its config dir).
+    use std::os::unix::fs::PermissionsExt;
+    let keyfile = std::fs::read_dir(tmp.path().join("config/publisher"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::metadata(&keyfile).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let keys: serde_json::Value = serde_json::from_str(
+        stdout(&fta(tmp.path(), &ftad, &["--json", "publisher", "keys"])).trim(),
+    )
+    .unwrap();
+    let key = &keys["keys"][0];
+    assert_eq!(
+        (
+            keys["keys"].as_array().unwrap().len(),
+            key["this_machine"].as_bool()
+        ),
+        (1, Some(true))
+    );
+    assert_eq!(key["fingerprint"], v["key_fingerprint"]);
+    // Removing the key revokes every version it signed.
+    let fp = key["fingerprint"].as_str().unwrap().to_owned();
+    assert!(
+        fta(tmp.path(), &ftad, &["publisher", "rm", &fp])
+            .status
+            .success()
+    );
+    let revoked = fta(
+        tmp.path(),
+        &ftad,
+        &["test", "ref-trend@0.1.0", "--dataset", "synthetic:bars=200"],
+    );
+    assert!(!revoked.status.success());
+    assert!(
+        String::from_utf8_lossy(&revoked.stderr).contains("removed"),
+        "{}",
+        String::from_utf8_lossy(&revoked.stderr)
+    );
+    // Publishing again re-registers the key; the version runs again.
+    assert!(publish(&agent, &manifest).status.success());
+    assert!(
+        fta(
+            tmp.path(),
+            &ftad,
+            &["test", "ref-trend@0.1.0", "--dataset", "synthetic:bars=200"]
+        )
+        .status
+        .success()
+    );
+    let audit = stdout(&fta(tmp.path(), &ftad, &["audit", "ls", "-n", "200"]));
+    assert!(audit.contains("publisher.manage"), "{audit}");
     assert_eq!(
         audit.matches("agent.publish").count(),
-        4,
+        5,
         "every publish is audited:\n{audit}"
     );
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());

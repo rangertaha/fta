@@ -13,6 +13,7 @@ mod deploy;
 mod format;
 mod identity;
 mod mcp;
+mod publisher;
 mod remote;
 mod rpc;
 mod runs;
@@ -72,6 +73,9 @@ enum Command {
     /// Remote access over mTLS: set up, issue client certificates, manage profiles.
     #[command(subcommand)]
     Remote(remote::RemoteCmd),
+    /// Publisher keys (Ed25519) that sign published agents.
+    #[command(subcommand)]
+    Publisher(publisher::PublisherCmd),
     /// Historical data: providers, backfill into the server's lake, coverage, bars.
     #[command(subcommand)]
     Data(data::DataCmd),
@@ -159,6 +163,7 @@ async fn main() -> ExitCode {
             Command::Test(a) => runs::test(a, &target).await,
             Command::Agent(cmd) => agent::run(cmd, &target).await,
             Command::Data(cmd) => data::run(cmd, &target).await,
+            Command::Publisher(cmd) => publisher::run(cmd, &target).await,
             Command::Runs(cmd) => runs::runs(cmd, &target).await,
         }
     }
