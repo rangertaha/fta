@@ -23,6 +23,24 @@ service DataService {
   rpc CreateDataset(CreateDatasetRequest) returns (PinnedDataset);
   // Pinned datasets, newest version first.
   rpc Datasets(DatasetsRequest) returns (DatasetsResponse);
+  // Splits a pinned dataset into train / val / test periods (once; the test period is a locked
+  // holdout that only gate runs read, and every read is counted).
+  rpc SplitDataset(SplitDatasetRequest) returns (PinnedDataset);
+}
+
+message DateRange {
+  string from = 1;
+  string to = 2;
+}
+
+message SplitDatasetRequest {
+  string name = 1;
+  uint32 number = 2;
+  DateRange train = 3;
+  DateRange val = 4;
+  DateRange test = 5;
+  // Whole days left out between periods, so labels near a boundary can't leak (default 0).
+  uint32 embargo_days = 6;
 }
 
 message CreateDatasetRequest {
@@ -48,6 +66,13 @@ message PinnedDataset {
   int64 created_at_ns = 9;
   // The previous pin of this name had identical bars (no new number was made).
   bool unchanged = 10;
+  // Set by SplitDataset.
+  DateRange train = 11;
+  DateRange val = 12;
+  DateRange test = 13;
+  uint32 embargo_days = 14;
+  // How many gate runs have read the test period (more than one: overfitting risk).
+  uint64 holdout_reads = 15;
 }
 
 message DatasetsRequest {
