@@ -102,6 +102,22 @@ pub fn parse_lake_dataset(spec: &str) -> Result<LakeDataset, Status> {
 
 const DATASET: &str = "dataset/";
 
+/// A pinned dataset's periods (§4.2): train and val are open; test is the locked holdout.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Splits {
+    train: (String, String),
+    val: (String, String),
+    test: (String, String),
+    embargo_days: u32,
+}
+
+fn range_pb(r: &(String, String)) -> Option<pb::DateRange> {
+    Some(pb::DateRange {
+        from: r.0.clone(),
+        to: r.1.clone(),
+    })
+}
+
 /// A pinned dataset (`docs/design/03-data.md` §4.2): a lake selection frozen at a Delta version,
 /// with the content hash of its bars.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -115,6 +131,10 @@ struct Pin {
     hash: String,
     created_by: String,
     created_at_ns: i64,
+    #[serde(default)]
+    splits: Option<Splits>,
+    #[serde(default)]
+    holdout_reads: u64,
 }
 
 impl Pin {
@@ -130,6 +150,11 @@ impl Pin {
             created_by: self.created_by.clone(),
             created_at_ns: self.created_at_ns,
             unchanged,
+            train: self.splits.as_ref().and_then(|x| range_pb(&x.train)),
+            val: self.splits.as_ref().and_then(|x| range_pb(&x.val)),
+            test: self.splits.as_ref().and_then(|x| range_pb(&x.test)),
+            embargo_days: self.splits.as_ref().map_or(0, |x| x.embargo_days),
+            holdout_reads: self.holdout_reads,
         }
     }
 }
@@ -162,15 +187,34 @@ fn valid_dataset_name(n: &str) -> bool {
         && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-/// Resolves a dataset name to bars: synthetic sets, `lake:…` (the lake now), or
-/// `dataset:<name>[@n]` (a pinned dataset, read at its Delta version and checked against its
-/// hash). Returns the fully qualified name (`dataset:btc-1d@2`) for run manifests.
+/// Resolves a dataset name to bars (no gate: a locked test period is refused). See
+/// [`resolve_run`].
 pub async fn resolve<K: KvStore>(
     data_dir: &Path,
     kv: &K,
     name: &str,
 ) -> Result<(String, Vec<fta_core::Bar>), Status> {
-    if let Some(rest) = name.strip_prefix("dataset:") {
+    resolve_run(data_dir, kv, name, false)
+        .await
+        .map(|(n, b, _)| (n, b))
+}
+
+/// Resolves a dataset name to bars: synthetic sets, `lake:…` (the lake now), or
+/// `dataset:<name>[@n][#train|#val|#test]` (a pinned dataset, read at its Delta version and
+/// checked against its hash; a part keeps only that period's bars). `#test` is the locked
+/// holdout: only `gate` runs may read it, and every read is counted (the count is returned).
+/// Returns the fully qualified name (`dataset:btc-1d@2#val`) for run manifests.
+pub async fn resolve_run<K: KvStore>(
+    data_dir: &Path,
+    kv: &K,
+    name: &str,
+    gate: bool,
+) -> Result<(String, Vec<fta_core::Bar>, Option<u64>), Status> {
+    if let Some(full) = name.strip_prefix("dataset:") {
+        let (rest, part) = match full.split_once('#') {
+            Some((r, p)) => (r, Some(p)),
+            None => (full, None),
+        };
         let (n, number) = match rest.split_once('@') {
             Some((n, v)) => (
                 n,
@@ -180,7 +224,7 @@ pub async fn resolve<K: KvStore>(
             ),
             None => (rest, None),
         };
-        let pin = pins(kv, n)
+        let mut pin = pins(kv, n)
             .await?
             .into_iter()
             .find(|p| number.is_none_or(|x| p.number == x))
@@ -189,8 +233,39 @@ pub async fn resolve<K: KvStore>(
                     "no pinned dataset {rest} (fta data datasets lists them)"
                 ))
             })?;
+        let range = match part {
+            None => None,
+            Some(p) => {
+                let s = pin.splits.as_ref().ok_or_else(|| {
+                    Status::failed_precondition(format!(
+                        "dataset {}@{} has no splits (fta data split)",
+                        pin.name, pin.number
+                    ))
+                })?;
+                Some(match p {
+                    "train" => s.train.clone(),
+                    "val" => s.val.clone(),
+                    "test" if gate => s.test.clone(),
+                    "test" => {
+                        return Err(Status::permission_denied(
+                            "the test period is a locked holdout: only gate runs read it (fta test --gate)",
+                        ));
+                    }
+                    other => {
+                        return Err(Status::invalid_argument(format!(
+                            "unknown dataset part #{other} (train, val, test)"
+                        )));
+                    }
+                })
+            }
+        };
+        if gate && part != Some("test") {
+            return Err(Status::invalid_argument(
+                "a gate run evaluates a dataset's locked test period: use dataset:<name>@<n>#test",
+            ));
+        }
         let d = parse_lake_dataset(&pin.spec)?;
-        let bars = Lake::new(data_dir.join("lake"))
+        let mut bars = Lake::new(data_dir.join("lake"))
             .bars_at(
                 &d.instrument,
                 d.interval,
@@ -212,8 +287,37 @@ pub async fn resolve<K: KvStore>(
                 pin.name, pin.number
             )));
         }
-        return Ok((format!("dataset:{}@{}", pin.name, pin.number), bars));
+        let mut reads = None;
+        if let Some((from, to)) = &range {
+            bars.retain(|b| {
+                let day = fta_data::provider::utc_date(b.ts_event.raw());
+                day.as_str() >= from.as_str() && day.as_str() <= to.as_str()
+            });
+            if part == Some("test") {
+                pin.holdout_reads += 1;
+                kv.put(
+                    pin_key(&pin.name, pin.number).as_bytes(),
+                    &serde_json::to_vec(&pin).map_err(store_err)?,
+                )
+                .await
+                .map_err(store_err)?;
+                reads = Some(pin.holdout_reads);
+            }
+        }
+        let qualified = match part {
+            Some(p) => format!("dataset:{}@{}#{p}", pin.name, pin.number),
+            None => format!("dataset:{}@{}", pin.name, pin.number),
+        };
+        return Ok((qualified, bars, reads));
     }
+    let (n, b) = resolve_plain(data_dir, name).await?;
+    Ok((n, b, None))
+}
+
+async fn resolve_plain(
+    data_dir: &Path,
+    name: &str,
+) -> Result<(String, Vec<fta_core::Bar>), Status> {
     if !name.starts_with("lake:") {
         return crate::runs::dataset(name);
     }
@@ -966,6 +1070,8 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
                 hash,
                 created_by: p.name.clone(),
                 created_at_ns: d.id.now().raw(),
+                splits: None,
+                holdout_reads: 0,
             };
             d.kv.put(
                 pin_key(&pin.name, pin.number).as_bytes(),
@@ -1003,6 +1109,58 @@ impl<K: KvStore + 'static, C: Clock + 'static> DataService for DataApi<K, C> {
             .map(|p| p.pb(false))
             .collect();
         Ok(Response::new(pb::DatasetsResponse { datasets }))
+    }
+
+    async fn split_dataset(
+        &self,
+        req: Request<pb::SplitDatasetRequest>,
+    ) -> Result<Response<pb::PinnedDataset>, Status> {
+        let d = &self.0;
+        let (p, _) = d.id.authorize(&req, Op::DataSync).await?;
+        let r = req.into_inner();
+        let result = async {
+            let mut pin = pins(d.kv.as_ref(), &r.name)
+                .await?
+                .into_iter()
+                .find(|x| r.number == 0 || x.number == r.number)
+                .ok_or_else(|| Status::not_found(format!("no pinned dataset {}@{}", r.name, r.number)))?;
+            if pin.splits.is_some() {
+                return Err(Status::already_exists(format!("dataset {}@{} is already split; splits never change (pin a new dataset)", pin.name, pin.number)));
+            }
+            let get = |x: &Option<pb::DateRange>, what: &str| -> Result<(String, String), Status> {
+                let x = x.as_ref().ok_or_else(|| Status::invalid_argument(format!("missing {what} period")))?;
+                for v in [&x.from, &x.to] {
+                    fta_data::provider::days_from_civil(v).map_err(|e| Status::invalid_argument(format!("{what}: {e}")))?;
+                }
+                if x.from > x.to {
+                    return Err(Status::invalid_argument(format!("{what}: from is after to")));
+                }
+                Ok((x.from.clone(), x.to.clone()))
+            };
+            let (train, val, test) = (get(&r.train, "train")?, get(&r.val, "val")?, get(&r.test, "test")?);
+            let day = |s: &str| fta_data::provider::days_from_civil(s).unwrap_or(0);
+            let gap = i64::from(r.embargo_days);
+            if day(&val.0) - day(&train.1) <= gap || day(&test.0) - day(&val.1) <= gap {
+                return Err(Status::invalid_argument(format!("periods must be in order (train < val < test), with more than {gap} embargo day(s) between them")));
+            }
+            let spec = parse_lake_dataset(&pin.spec)?;
+            if train.0 < spec.from || test.1 > spec.to {
+                return Err(Status::invalid_argument(format!("periods must lie inside the dataset ({}..{})", spec.from, spec.to)));
+            }
+            pin.splits = Some(Splits { train, val, test, embargo_days: r.embargo_days });
+            d.kv.put(pin_key(&pin.name, pin.number).as_bytes(), &serde_json::to_vec(&pin).map_err(store_err)?).await.map_err(store_err)?;
+            Ok(pin.pb(false))
+        }
+        .await;
+        let (o, det) = match &result {
+            Ok(x) => (Outcome::Allowed, format!("split {}@{}", x.name, x.number)),
+            Err(s) => (
+                Outcome::Failed,
+                format!("split {}: {}", r.name, s.message()),
+            ),
+        };
+        d.id.record(&p.name, "data.dataset", o, &det).await?;
+        result.map(Response::new)
     }
 }
 

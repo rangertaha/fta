@@ -28,6 +28,10 @@ pub struct TestArgs {
     /// Slippage in basis points of price.
     #[arg(long, default_value_t = 5)]
     pub slippage_bps: u32,
+    /// A gate run: evaluate on a dataset's locked test period (`--dataset dataset:<name>@<n>#test`).
+    /// Every gate run counts against that holdout.
+    #[arg(long)]
+    pub gate: bool,
 }
 
 /// Run-record commands.
@@ -73,7 +77,7 @@ pub fn parse_params(params: &[String]) -> Result<Value> {
 pub fn report_json(r: &pb::RunReport) -> Value {
     let m = r.metrics.unwrap_or_default();
     json!({
-        "run_id": r.run_id, "kind": r.kind, "agent": r.agent, "agent_hash": r.agent_hash, "dataset_hash": r.dataset_hash,
+        "run_id": r.run_id, "kind": r.kind, "agent": r.agent, "agent_hash": r.agent_hash, "dataset_hash": r.dataset_hash, "gate": r.gate, "holdout_reads": r.holdout_reads,
         "dataset": r.dataset, "params": serde_json::from_str::<Value>(&r.params_json).unwrap_or(Value::Null),
         "fee_bps": r.fee_bps, "slippage_bps": r.slippage_bps, "principal": r.principal,
         "started_at_ns": r.started_at_ns, "duration_ms": r.duration_ns / 1_000_000, "sandboxed": r.sandboxed,
@@ -120,6 +124,17 @@ fn print_report(r: &pb::RunReport) {
         "  agent hash  {}",
         &r.agent_hash[..16.min(r.agent_hash.len())]
     );
+    if r.gate {
+        let warn = if r.holdout_reads > 1 {
+            format!(
+                "  WARNING: this holdout has now been evaluated {} times; repeated evaluation overfits it",
+                r.holdout_reads
+            )
+        } else {
+            String::new()
+        };
+        println!("  gate        holdout read #{}{warn}", r.holdout_reads);
+    }
     if !r.dataset_hash.is_empty() {
         println!(
             "  data hash   {}",
@@ -173,6 +188,7 @@ pub async fn test(a: TestArgs, t: &Target) -> Result<ExitCode> {
         .backtest(pb::BacktestRequest {
             agent_path,
             agent_ref,
+            gate: a.gate,
             dataset: a.dataset,
             params_json: params.to_string(),
             initial_cash: 0,

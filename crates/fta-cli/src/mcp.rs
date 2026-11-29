@@ -102,7 +102,8 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "dataset": { "type": "string", "default": "dev", "description": "\"dev\", \"synthetic:seed=N,bars=N\", or \"lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>[@source]\"." },
                 "params": { "type": "object", "description": "Strategy parameters, e.g. {\"fast\": 10, \"slow\": 40}." },
                 "fee_bps": { "type": "integer", "minimum": 0, "default": 10 },
-                "slippage_bps": { "type": "integer", "minimum": 0, "default": 5 } },
+                "slippage_bps": { "type": "integer", "minimum": 0, "default": 5 },
+                "gate": { "type": "boolean", "description": "A gate run on a dataset's locked test period (dataset:<name>@<n>#test); every gate run is counted against the holdout. Use #train / #val while iterating." } },
                 "additionalProperties": false }),
         ),
         Op::AgentPublish => (
@@ -167,7 +168,9 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "force": { "type": "boolean", "default": false },
                 "cancel": { "type": "string", "description": "A job id to cancel." },
                 "pin": { "type": "object", "description": "Instead of syncing: pin a lake selection as a reproducible dataset, {\"name\": \"btc-1d\", \"spec\": \"lake:BTC-USD.COINBASE:1d:2024-01-01..2024-12-31\"}; backtest it as dataset:<name>[@n].",
-                    "properties": { "name": { "type": "string" }, "spec": { "type": "string" } }, "required": ["name", "spec"] } },
+                    "properties": { "name": { "type": "string" }, "spec": { "type": "string" } }, "required": ["name", "spec"] },
+                "split": { "type": "object", "description": "Instead of syncing: split a pinned dataset once, {\"name\": \"btc-1d\", \"number\": 1, \"train\": \"2024-01-01..2024-06-30\", \"val\": \"2024-07-05..2024-09-30\", \"test\": \"2024-10-05..2024-12-31\", \"embargo_days\": 3}. The test period is a locked holdout.",
+                    "properties": { "name": { "type": "string" }, "number": { "type": "integer" }, "train": { "type": "string" }, "val": { "type": "string" }, "test": { "type": "string" }, "embargo_days": { "type": "integer" } }, "required": ["name", "train", "val", "test"] } },
                 "additionalProperties": false }),
         ),
         Op::DataRead => (
@@ -380,6 +383,7 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                 .backtest(pb::BacktestRequest {
                     agent_path,
                     agent_ref,
+                    gate: args.get("gate").and_then(Value::as_bool).unwrap_or(false),
                     dataset: str_arg(args, "dataset").unwrap_or("dev").to_owned(),
                     params_json: args
                         .get("params")
@@ -491,6 +495,31 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
             serde_json::from_str(&r.result_json).unwrap_or(Value::String(r.result_json))
         }
         Op::DataSync => {
+            if let Some(sp) = args.get("split") {
+                let range = |k: &str| -> Result<Option<pb::DateRange>, String> {
+                    let v = str_arg(sp, k).ok_or(format!("split needs {k}"))?;
+                    let (a, b) = v.split_once("..").ok_or(format!("{k}: use from..to"))?;
+                    Ok(Some(pb::DateRange {
+                        from: a.to_owned(),
+                        to: b.to_owned(),
+                    }))
+                };
+                let d = c
+                    .data
+                    .split_dataset(pb::SplitDatasetRequest {
+                        name: str_arg(sp, "name").ok_or("split needs name")?.to_owned(),
+                        number: sp.get("number").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        train: range("train")?,
+                        val: range("val")?,
+                        test: range("test")?,
+                        embargo_days: sp.get("embargo_days").and_then(Value::as_u64).unwrap_or(0)
+                            as u32,
+                    })
+                    .await
+                    .map_err(e)?
+                    .into_inner();
+                return Ok(crate::data::pinned_json(&d));
+            }
             if let Some(pin) = args.get("pin") {
                 let d = c
                     .data

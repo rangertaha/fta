@@ -89,6 +89,24 @@ pub enum DataCmd {
         /// lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>[@source]
         spec: String,
     },
+    /// Split a pinned dataset into train / val / test periods (once). The test period is a locked
+    /// holdout: only `fta test --gate` reads it, and every read is counted.
+    Split {
+        /// name[@n] (default: the latest pin).
+        dataset: String,
+        /// Train period, from..to.
+        #[arg(long)]
+        train: String,
+        /// Validation period, from..to.
+        #[arg(long)]
+        val: String,
+        /// Test (holdout) period, from..to.
+        #[arg(long)]
+        test: String,
+        /// Whole days left out between periods.
+        #[arg(long, default_value_t = 0)]
+        embargo_days: u32,
+    },
     /// Pinned datasets, newest number first.
     Datasets {
         /// Only this name.
@@ -145,6 +163,13 @@ pub fn pinned_json(d: &pb::PinnedDataset) -> Value {
         "dataset": format!("dataset:{}@{}", d.name, d.number), "name": d.name, "number": d.number, "spec": d.spec,
         "source": d.source, "lake_version": d.lake_version, "bars": d.bars, "hash": d.hash,
         "created_by": d.created_by, "unchanged": d.unchanged,
+        "splits": d.train.as_ref().map(|t| json!({
+            "train": format!("{}..{}", t.from, t.to),
+            "val": d.val.as_ref().map(|x| format!("{}..{}", x.from, x.to)),
+            "test": d.test.as_ref().map(|x| format!("{}..{}", x.from, x.to)),
+            "embargo_days": d.embargo_days,
+        })),
+        "holdout_reads": d.holdout_reads,
     })
 }
 
@@ -538,6 +563,59 @@ pub async fn run(cmd: DataCmd, t: &Target) -> Result<ExitCode> {
                 );
                 println!(
                     "  fta test <agent> --dataset dataset:{}@{}",
+                    d.name, d.number
+                );
+            }
+        }
+        DataCmd::Split {
+            dataset,
+            train,
+            val,
+            test,
+            embargo_days,
+        } => {
+            let (name, number) = match dataset.trim_start_matches("dataset:").split_once('@') {
+                Some((n, v)) => (
+                    n.to_owned(),
+                    v.parse()
+                        .map_err(|_| anyhow::anyhow!("bad dataset number in {dataset:?}"))?,
+                ),
+                None => (dataset.trim_start_matches("dataset:").to_owned(), 0),
+            };
+            let range = |s: &str| -> Result<pb::DateRange> {
+                let (a, b) = s
+                    .split_once("..")
+                    .ok_or_else(|| anyhow::anyhow!("periods are from..to (got {s:?})"))?;
+                Ok(pb::DateRange {
+                    from: a.to_owned(),
+                    to: b.to_owned(),
+                })
+            };
+            let d = c
+                .split_dataset(pb::SplitDatasetRequest {
+                    name,
+                    number,
+                    train: Some(range(&train)?),
+                    val: Some(range(&val)?),
+                    test: Some(range(&test)?),
+                    embargo_days,
+                })
+                .await
+                .map_err(status_err)?
+                .into_inner();
+            if t.json {
+                println!("{}", pinned_json(&d));
+            } else {
+                println!(
+                    "split dataset:{}@{}: train {train}, val {val}, test {test} (locked holdout), embargo {embargo_days} day(s)",
+                    d.name, d.number
+                );
+                println!(
+                    "  fta test <agent> --dataset dataset:{}@{}#train  (or #val)",
+                    d.name, d.number
+                );
+                println!(
+                    "  fta test <agent> --gate --dataset dataset:{}@{}#test   (counted)",
                     d.name, d.number
                 );
             }

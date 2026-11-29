@@ -28,6 +28,8 @@ message BacktestRequest {
   bool use_default_costs = 7;
   // A published agent: "name@version", or "name" for its latest version (any caller).
   string agent_ref = 8;
+  // A gate run: the only kind allowed to read a dataset's locked test period (dataset:<name>#test).
+  bool gate = 9;
 }
 
 message RunMetrics {
@@ -61,6 +63,9 @@ message RunReport {
   bool sandboxed = 13;
   // SHA-256 of the bars the run used (fta_data::bars::hash_bars): equal hashes, identical data.
   string dataset_hash = 14;
+  // A gate run, and how many times this run's holdout has now been read (gate runs only).
+  bool gate = 15;
+  uint64 holdout_reads = 16;
 }
 
 message ListRunsRequest {

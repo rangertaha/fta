@@ -212,7 +212,12 @@ Every provider's bars go through one function (`fta-data::sync::canonicalize`) b
 - **Use**: `--dataset dataset:<name>[@n]` (latest if no `n`) reads the pinned version through **Delta time travel** and refuses to run if the hash no longer matches. Re-syncs, corrected files and new providers never change a pinned dataset.
 - **Every run** records `dataset_hash`, so two runs used the same data exactly when their hashes are equal (`fta runs diff` shows "same data" / "DIFFERENT data").
 - **Tested**: Massive "republishes" corrected files; `lake:` reads the new data, while `dataset:aapl-1d@1` reproduces the earlier run's metrics exactly.
-- **Not yet** (§4.2): splits with a locked holdout, quality thresholds, and publishing datasets to other servers. Lake `VACUUM` must keep the files of pinned versions; no vacuum runs yet.
+- **Splits (built)**: `fta data split <name>@<n> --train a..b --val c..d --test e..f [--embargo-days N]` (MCP `data_sync` with `split`) is set **once** per pin. Periods must be in order and inside the dataset, with more than the embargo between them.
+  - `dataset:<name>@n#train` and `#val` work anywhere.
+  - **`#test` is a locked holdout**: only `fta test --gate` (`run_backtest` with `gate: true`) reads it, and a gate run reads nothing else.
+  - Every gate read is **counted** (`holdout_reads`, shown in the run report, with a warning after the first) and audited.
+  - This applies equally to human and AI principals.
+- **Not yet**: quality thresholds, and publishing datasets to other servers. Lake `VACUUM` must keep the files of pinned versions; no vacuum runs yet.
 
 ### 4.1.2 Indicators (M3c)
 - **`fta-indicators`** (AGPL, domain layer, no dependencies) holds **307 indicators** in 11 groups (overlap, momentum, volatility, volume, statistic, cycle, candlestick, price, trend, operator, …), ported from the author's `massive-ta`.

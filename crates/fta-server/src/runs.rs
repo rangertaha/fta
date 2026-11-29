@@ -142,6 +142,10 @@ struct StoredRun {
     /// SHA-256 of the bars used.
     #[serde(default)]
     dataset_hash: String,
+    #[serde(default)]
+    gate: bool,
+    #[serde(default)]
+    holdout_reads: u64,
 }
 
 impl StoredRun {
@@ -153,6 +157,8 @@ impl StoredRun {
             agent_hash: self.agent_hash.clone(),
             dataset: self.dataset.clone(),
             dataset_hash: self.dataset_hash.clone(),
+            gate: self.gate,
+            holdout_reads: self.holdout_reads,
             params_json: self.params_json.clone(),
             fee_bps: self.fee_bps,
             slippage_bps: self.slippage_bps,
@@ -311,8 +317,8 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
             ));
         }
         let params_json = params.to_string();
-        let (dataset_name, bars) =
-            crate::data::resolve(&self.data_dir, self.kv.as_ref(), &r.dataset).await?;
+        let (dataset_name, bars, holdout_reads) =
+            crate::data::resolve_run(&self.data_dir, self.kv.as_ref(), &r.dataset, r.gate).await?;
         let dataset_hash = fta_data::bars::hash_bars(&bars).to_string();
         let cfg = SimConfig {
             initial_cash: if r.initial_cash > 0 {
@@ -359,6 +365,8 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
             agent_hash: agent_hash.to_string(),
             dataset: dataset_name,
             dataset_hash: dataset_hash.clone(),
+            gate: r.gate,
+            holdout_reads: holdout_reads.unwrap_or(0),
             params_json,
             fee_bps: cfg.fee_bps,
             slippage_bps: cfg.slippage_bps,

@@ -1496,6 +1496,127 @@ fn massive_backfill_then_backtest_on_lake_data() {
     );
     let p2 = pin(tmp.path());
     assert_eq!(p2["dataset"], "dataset:aapl-1d@2");
+    // Splits with a locked holdout (dataset @1 runs 2024-01-02..2024-07-19).
+    let split = |ds: &str, train: &str, val: &str, test: &str| {
+        fta(
+            tmp.path(),
+            &ftad,
+            &[
+                "--json",
+                "data",
+                "split",
+                ds,
+                "--train",
+                train,
+                "--val",
+                val,
+                "--test",
+                test,
+                "--embargo-days",
+                "3",
+            ],
+        )
+    };
+    assert!(
+        !split(
+            "aapl-1d@1",
+            "2024-01-02..2024-05-10",
+            "2024-05-05..2024-06-10",
+            "2024-06-15..2024-07-19"
+        )
+        .status
+        .success(),
+        "overlap refused"
+    );
+    let sp = split(
+        "aapl-1d@1",
+        "2024-01-02..2024-04-30",
+        "2024-05-05..2024-06-10",
+        "2024-06-15..2024-07-19",
+    );
+    assert!(
+        sp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    assert!(
+        !split(
+            "aapl-1d@1",
+            "2024-01-02..2024-04-30",
+            "2024-05-05..2024-06-10",
+            "2024-06-15..2024-07-19"
+        )
+        .status
+        .success(),
+        "splits never change"
+    );
+    let train = run("dataset:aapl-1d@1#train");
+    assert_eq!(
+        (train["dataset"].as_str(), train["metrics"]["bars"].as_u64()),
+        (Some("dataset:aapl-1d@1#train"), Some(120))
+    );
+    let locked = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "test",
+            agent.to_str().unwrap(),
+            "--dataset",
+            "dataset:aapl-1d@1#test",
+        ],
+    );
+    assert!(!locked.status.success());
+    assert!(
+        String::from_utf8_lossy(&locked.stderr).contains("locked holdout"),
+        "{}",
+        String::from_utf8_lossy(&locked.stderr)
+    );
+    let gate = || {
+        let o = fta(
+            tmp.path(),
+            &ftad,
+            &[
+                "--json",
+                "test",
+                agent.to_str().unwrap(),
+                "--gate",
+                "--dataset",
+                "dataset:aapl-1d@1#test",
+                "-p",
+                "fast=5",
+                "-p",
+                "slow=20",
+            ],
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_str::<serde_json::Value>(stdout(&o).trim()).unwrap()
+    };
+    let g1 = gate();
+    assert_eq!(
+        (
+            g1["gate"].as_bool(),
+            g1["holdout_reads"].as_u64(),
+            g1["metrics"]["bars"].as_u64()
+        ),
+        (Some(true), Some(1), Some(35))
+    );
+    assert_eq!(gate()["holdout_reads"], 2, "every gate run is counted");
+    let wrong = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "test",
+            agent.to_str().unwrap(),
+            "--gate",
+            "--dataset",
+            "dataset:aapl-1d@1#train",
+        ],
+    );
+    assert!(
+        !wrong.status.success(),
+        "a gate run evaluates the test period only"
+    );
+
     let ls = fta(tmp.path(), &ftad, &["--json", "data", "datasets"]);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(stdout(&ls).trim()).unwrap()["datasets"]

@@ -336,6 +336,7 @@ async fn dev(
                         slippage_bps: 5,
                         use_default_costs: false,
                         agent_ref: String::new(),
+                        gate: false,
                     })
                     .await;
                 match r {
