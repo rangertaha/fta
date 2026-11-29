@@ -20,6 +20,7 @@ pub mod identity;
 pub mod lock;
 pub mod metrics;
 pub mod pki;
+pub mod registry;
 pub mod remote;
 pub mod runs;
 pub mod runtime;

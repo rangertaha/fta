@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::data::{Data, DataApi};
 use crate::identity::Identity;
 use crate::lock::DataDirLock;
+use crate::registry::{Registry, RegistryApi};
 use crate::remote::{RemoteApi, TlsFiles};
 use crate::runs::RunApi;
 use crate::service::{AuditApi, PrincipalApi, ServerApi, ServerInfo};
@@ -17,6 +18,7 @@ use fta_rpc::api::v1::auth_service_server::AuthServiceServer;
 use fta_rpc::api::v1::data_service_server::DataServiceServer;
 use fta_rpc::api::v1::deployment_service_server::DeploymentServiceServer;
 use fta_rpc::api::v1::principal_service_server::PrincipalServiceServer;
+use fta_rpc::api::v1::registry_service_server::RegistryServiceServer;
 use fta_rpc::api::v1::remote_service_server::RemoteServiceServer;
 use fta_rpc::api::v1::run_service_server::RunServiceServer;
 use fta_rpc::api::v1::secret_service_server::SecretServiceServer;
@@ -139,6 +141,7 @@ struct Services<K: KvStore, C: Clock> {
     runs: RunApi<K, C>,
     deployments: DeploymentApi<K, C>,
     data: DataApi<K, C>,
+    registry: RegistryApi<K, C>,
 }
 
 impl<K: KvStore + 'static, C: Clock + 'static> Services<K, C> {
@@ -154,6 +157,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Services<K, C> {
             .add_service(RunServiceServer::new(self.runs.clone()))
             .add_service(DeploymentServiceServer::new(self.deployments.clone()))
             .add_service(DataServiceServer::new(self.data.clone()))
+            .add_service(RegistryServiceServer::new(self.registry.clone()))
     }
 }
 
@@ -239,12 +243,14 @@ where
         .map(Path::to_path_buf)
         .unwrap_or_else(|| config.data_dir.clone());
     let sandbox = crate::sandbox::Sandbox::probe(config.sandbox, crate::sandbox::Limits::default());
+    let registry = Arc::new(Registry::new(id.clone(), kv.clone(), &config.data_dir));
     let supervisor = Arc::new(Supervisor::new(
         id.clone(),
         kv.clone(),
         config.data_dir.clone(),
         agent_socket_dir.clone(),
         sandbox.clone(),
+        registry.clone(),
     ));
     let data = Arc::new(Data::new(
         id.clone(),
@@ -270,9 +276,11 @@ where
             data_dir: config.data_dir.clone(),
             socket_dir: agent_socket_dir,
             sandbox,
+            registry: registry.clone(),
         },
         deployments: DeploymentApi(supervisor.clone()),
         data: DataApi(data.clone()),
+        registry: RegistryApi(registry.clone()),
     };
     drop(vault);
     let remote = bind_remote(&config).await?;

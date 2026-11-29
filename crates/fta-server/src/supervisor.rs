@@ -63,6 +63,9 @@ struct Spec {
     bar_interval_ms: u32,
     desired: String,
     created_by: String,
+    /// The published agent (`name@version`, pinned at deploy time), if from the registry.
+    #[serde(default)]
+    agent_ref: String,
 }
 
 /// A deployment's live status.
@@ -108,6 +111,7 @@ pub struct Supervisor<K: KvStore, C: Clock> {
     running: Mutex<HashMap<String, Running>>,
     dead_man: Duration,
     backoff: Duration,
+    registry: Arc<crate::registry::Registry<K, C>>,
 }
 
 impl<K: KvStore + 'static, C: Clock + 'static> Supervisor<K, C> {
@@ -118,6 +122,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Supervisor<K, C> {
         data_dir: PathBuf,
         socket_dir: PathBuf,
         sandbox: Sandbox,
+        registry: Arc<crate::registry::Registry<K, C>>,
     ) -> Self {
         Self {
             id,
@@ -130,6 +135,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Supervisor<K, C> {
             running: Mutex::new(HashMap::new()),
             dead_man: env_ms("FTA_DEAD_MAN_MS", AGENT_TIMEOUT.as_millis() as u64),
             backoff: env_ms("FTA_RESTART_BACKOFF_MS", 1_000),
+            registry,
         }
     }
 
@@ -257,6 +263,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> Supervisor<K, C> {
             equity: live.equity,
             sandboxed: live.sandboxed,
             created_by: spec.created_by,
+            agent_ref: spec.agent_ref,
         }
     }
 
@@ -598,10 +605,18 @@ impl<K: KvStore + 'static, C: Clock + 'static> DeploymentService for DeploymentA
         let s = &self.0;
         let (p, by) = s.id.authorize(&req, Op::DeployManage).await?;
         let r = req.into_inner();
-        let detail = format!("{} {}", r.name, r.agent_path);
+        let detail = format!(
+            "{} {}",
+            r.name,
+            if r.agent_ref.is_empty() {
+                &r.agent_path
+            } else {
+                &r.agent_ref
+            }
+        );
         let result = async {
-            if by == AuthenticatedBy::Certificate {
-                return Err(Status::permission_denied("remote callers can't deploy agent binaries by path; publish the agent instead (M2c)"));
+            if by == AuthenticatedBy::Certificate && r.agent_ref.is_empty() {
+                return Err(Status::permission_denied("remote callers can't deploy agent binaries by path; publish the agent (fta agent publish) and use agent_ref"));
             }
             if !valid_name(&r.name) {
                 return Err(Status::invalid_argument("deployment names use lowercase letters, digits and '-', starting with a letter"));
@@ -613,7 +628,13 @@ impl<K: KvStore + 'static, C: Clock + 'static> DeploymentService for DeploymentA
             if mode != "paper" {
                 return Err(Status::invalid_argument("only paper deployments are available until real accounts (M4)"));
             }
-            let path = PathBuf::from(&r.agent_path);
+            // A registry reference is pinned to its exact version now, so a later publish never
+            // changes what this deployment runs.
+            let resolved = if r.agent_ref.is_empty() { None } else { Some(s.registry.resolve(&r.agent_ref).await?) };
+            let path = match &resolved {
+                Some(x) => x.path.clone(),
+                None => PathBuf::from(&r.agent_path),
+            };
             if !path.is_absolute() || !path.is_file() {
                 return Err(Status::invalid_argument("agent_path must be an absolute path to a file"));
             }
@@ -627,8 +648,12 @@ impl<K: KvStore + 'static, C: Clock + 'static> DeploymentService for DeploymentA
             let bytes = std::fs::read(&path).map_err(|e| Status::invalid_argument(e.to_string()))?;
             let spec = Spec {
                 name: r.name.clone(),
-                agent: path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
-                agent_path: r.agent_path.clone(),
+                agent: match &resolved {
+                    Some(x) => x.name.clone(),
+                    None => path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+                },
+                agent_path: path.display().to_string(),
+                agent_ref: resolved.as_ref().map(|x| x.reference.clone()).unwrap_or_default(),
                 agent_hash: fta_core::ContentHash::of(&bytes).to_string(),
                 params_json: params.to_string(),
                 mode,

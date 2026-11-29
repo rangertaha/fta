@@ -146,13 +146,17 @@ pub enum Op {
     DataSync,
     /// Read lake coverage, bars and backfill jobs.
     DataRead,
+    /// Publish agent binaries to the registry.
+    AgentPublish,
+    /// Read the registry.
+    AgentRead,
 }
 
 const ANY: &[Role] = &Role::ALL;
 
 impl Op {
     /// Every operation.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::WhoAmI,
         Self::ServerStatus,
         Self::ServerShutdown,
@@ -182,6 +186,8 @@ impl Op {
         Self::AgentCall,
         Self::DataSync,
         Self::DataRead,
+        Self::AgentPublish,
+        Self::AgentRead,
     ];
 
     /// Stable name used in the audit log, e.g. `principal.add`.
@@ -216,6 +222,8 @@ impl Op {
             Self::AgentCall => "agent.call",
             Self::DataSync => "data.sync",
             Self::DataRead => "data.read",
+            Self::AgentPublish => "agent.publish",
+            Self::AgentRead => "agent.read",
         }
     }
 
@@ -227,6 +235,8 @@ impl Op {
             Self::RunBacktest => &[Role::Developer],
             Self::DeployRead => ANY,
             Self::DataRead => ANY,
+            Self::AgentRead => ANY,
+            Self::AgentPublish => &[Role::Developer],
             Self::DataSync => &[Role::Developer, Role::Operator],
             Self::DeployManage => &[Role::Trader, Role::Operator],
             Self::AgentCall => &[Role::Developer, Role::Trader, Role::Operator],

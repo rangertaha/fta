@@ -13,8 +13,8 @@ service RunService {
 }
 
 message BacktestRequest {
-  // Absolute path of the agent binary on the server's machine (local callers only, until
-  // artifacts can be published).
+  // Absolute path of the agent binary on the server's machine (local callers only). Set this or
+  // agent_ref.
   string agent_path = 1;
   // "dev" (bundled synthetic BTC-USD, 2 years hourly) or "synthetic:seed=<n>,bars=<n>".
   string dataset = 2;
@@ -26,6 +26,8 @@ message BacktestRequest {
   uint32 fee_bps = 5;
   uint32 slippage_bps = 6;
   bool use_default_costs = 7;
+  // A published agent: "name@version", or "name" for its latest version (any caller).
+  string agent_ref = 8;
 }
 
 message RunMetrics {

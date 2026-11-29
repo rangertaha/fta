@@ -17,6 +17,7 @@ pub fn deployment_json(d: &pb::Deployment) -> Value {
         "agent": d.agent,
         "agent_path": d.agent_path,
         "agent_hash": d.agent_hash,
+        "agent_ref": d.agent_ref,
         "params": serde_json::from_str::<Value>(&d.params_json).unwrap_or(Value::Null),
         "mode": d.mode,
         "dataset": d.dataset,
@@ -41,8 +42,11 @@ fn print(d: &pb::Deployment) {
         d.agent,
         &d.agent_hash[..d.agent_hash.len().min(16)]
     );
+    if !d.agent_ref.is_empty() {
+        println!("  published  {}", d.agent_ref);
+    }
     println!(
-        "  mode       {} · feed {} every {} ms",
+        "  mode      {} · feed {} every {} ms",
         d.mode, d.dataset, d.bar_interval_ms
     );
     println!("  state      {} (desired {})", d.state, d.desired);
@@ -78,14 +82,14 @@ pub async fn deploy(
     dataset: String,
     interval_ms: u32,
 ) -> Result<ExitCode> {
-    let path =
-        std::fs::canonicalize(&agent).with_context(|| format!("{} not found", agent.display()))?;
+    let (agent_path, agent_ref) = crate::runs::agent_arg(&agent)?;
     let params_json = crate::runs::parse_params(&params)?.to_string();
     let d = client(t)
         .await?
         .deploy(pb::DeployRequest {
             name,
-            agent_path: path.display().to_string(),
+            agent_path,
+            agent_ref,
             params_json,
             mode: "paper".into(),
             dataset,

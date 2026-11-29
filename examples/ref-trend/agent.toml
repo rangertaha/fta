@@ -1,0 +1,9 @@
+# Agent manifest (docs/design/02-agents.md §3.1): `fta agent publish examples/ref-trend`.
+name = "ref-trend"
+version = "0.1.0"
+kind = "native"
+modes = ["backtest", "paper", "live"]
+
+[params]
+fast = { type = "int", min = 2, max = 500, default = 20 }
+slow = { type = "int", min = 3, max = 2000, default = 50 }

@@ -20,7 +20,7 @@ service DeploymentService {
 message DeployRequest {
   // Deployment name (lowercase letters, digits, '-').
   string name = 1;
-  // Absolute path of the agent binary on the server (local callers only, until publishing).
+  // Absolute path of the agent binary on the server (local callers only). Set this or agent_ref.
   string agent_path = 2;
   string params_json = 3;
   // "paper" (the only mode until real accounts, M4).
@@ -29,6 +29,8 @@ message DeployRequest {
   string dataset = 5;
   // Wall-clock time between bars of the replayed feed (default 1000 ms).
   uint32 bar_interval_ms = 6;
+  // A published agent: "name@version", or "name" for its latest version (any caller).
+  string agent_ref = 7;
 }
 
 message Deployment {
@@ -53,6 +55,8 @@ message Deployment {
   double equity = 16;
   bool sandboxed = 17;
   string created_by = 18;
+  // The published agent it runs (name@version), if deployed from the registry.
+  string agent_ref = 19;
 }
 
 message ListDeploymentsRequest {}
