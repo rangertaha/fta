@@ -64,11 +64,26 @@ pub struct Ctx {
     intents: Vec<pb::Intent>,
     next_seq: u64,
     now: Nanos,
+    /// Requested indicator specs (Ta.Compute), and where each one's outputs start in `values`.
+    subscriptions: Vec<String>,
+    offsets: Vec<(usize, usize)>,
+    columns: Vec<String>,
+    values: Vec<f64>,
+    subscribing: bool,
 }
+
+/// A server-side indicator subscribed with [`Ctx::indicator`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ind(usize);
 
 impl Ctx {
     fn new() -> Self {
         Self {
+            subscriptions: Vec::new(),
+            offsets: Vec::new(),
+            columns: Vec::new(),
+            values: Vec::new(),
+            subscribing: false,
             params: serde_json::Value::Null,
             mode: String::new(),
             instruments: Vec::new(),
@@ -113,6 +128,42 @@ impl Ctx {
     /// The current position (as of the latest fill).
     pub fn position(&self, id: &InstrumentId) -> Qty {
         self.positions.get(id).copied().unwrap_or(Qty::ZERO)
+    }
+
+    /// Subscribes to a server-side indicator (Ta.Compute: all 307 `fta-indicators`, e.g.
+    /// `"rsi:14"`, `"bbands:20:2:2"`, `"macd"`). Call it in [`Strategy::on_start`]; read it with
+    /// [`Ctx::value`] / [`Ctx::output`] in `on_bar`. Values are causal (what was knowable at the
+    /// bar's close) and identical to `fta data bars --ind` and SQL; `None` while warming up.
+    pub fn indicator(&mut self, spec: &str) -> Ind {
+        assert!(
+            self.subscribing,
+            "subscribe to indicators in Strategy::on_start"
+        );
+        self.subscriptions.push(spec.to_owned());
+        Ind(self.subscriptions.len() - 1)
+    }
+
+    /// The indicator's first (or only) output at the current bar.
+    pub fn value(&self, ind: Ind) -> Option<f64> {
+        self.output(ind, 0)
+    }
+
+    /// One output of a multi-output indicator (e.g. `bbands`: 0 upper, 1 middle, 2 lower; see
+    /// [`Ctx::columns`]).
+    pub fn output(&self, ind: Ind, output: usize) -> Option<f64> {
+        let (start, width) = *self.offsets.get(ind.0)?;
+        if output >= width {
+            return None;
+        }
+        self.values
+            .get(start + output)
+            .copied()
+            .filter(|v| v.is_finite())
+    }
+
+    /// Labels of all subscribed indicator outputs, e.g. `["rsi(14)", "bbands.upper(20,2,2,0)", …]`.
+    pub fn columns(&self) -> &[String] {
+        &self.columns
     }
 
     /// Requests a target position: positive long, negative short, zero flat. The host's order
@@ -211,6 +262,7 @@ async fn session<S: Strategy>(
             agent: name.to_owned(),
             sdk_version: SDK_VERSION.to_owned(),
             token: token.to_owned(),
+            ready: true,
         })),
     })
     .await?;
@@ -242,13 +294,39 @@ async fn session<S: Strategy>(
                     bail!("duplicate welcome")
                 };
                 let mut s = make(&ctx);
+                ctx.subscribing = true;
                 s.on_start(&mut ctx);
+                ctx.subscribing = false;
                 strategy = Some(s);
+                tx.send(pb::AgentMessage {
+                    msg: Some(pb::agent_message::Msg::Ready(pb::Ready {
+                        indicators: ctx.subscriptions.clone(),
+                    })),
+                })
+                .await
+                .map_err(|_| anyhow!("host closed the session"))?;
+            }
+            Some(pb::host_message::Msg::Subscribed(sub)) => {
+                if !sub.error.is_empty() {
+                    bail!("indicator subscription refused: {}", sub.error);
+                }
+                let mut start = 0;
+                ctx.offsets = sub
+                    .widths
+                    .iter()
+                    .map(|w| {
+                        let o = (start, *w as usize);
+                        start += *w as usize;
+                        o
+                    })
+                    .collect();
+                ctx.columns = sub.columns;
             }
             Some(pb::host_message::Msg::Bar(b)) => {
                 let s = strategy.as_mut().context("bar before welcome")?;
                 let bar = bar_from(&b)?;
                 ctx.now = bar.close_time();
+                ctx.values = b.indicators;
                 s.on_bar(&mut ctx, &bar);
             }
             Some(pb::host_message::Msg::Fill(f)) => {

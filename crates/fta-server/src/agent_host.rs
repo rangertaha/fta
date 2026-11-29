@@ -113,6 +113,65 @@ pub(crate) async fn send(out: &Out, msg: hpb::host_message::Msg) -> Result<(), S
         .map_err(|_| Status::aborted("agent disconnected"))
 }
 
+/// The Ta.Compute handshake: if the agent's SDK sends `Ready` (Hello.ready), waits for it, parses
+/// the requested indicator specs and answers `Subscribed` (columns and widths, or the error, after
+/// which the session ends). Older SDKs get no indicators.
+pub(crate) async fn await_ready(
+    inbound: &mut Streaming<hpb::AgentMessage>,
+    out: &Out,
+    hello: &hpb::Hello,
+) -> Result<Vec<fta_data::features::Spec>, Status> {
+    if !hello.ready {
+        return Ok(Vec::new());
+    }
+    let ready = loop {
+        match recv_timeout(inbound, "send Ready").await?.msg {
+            Some(hpb::agent_message::Msg::Ready(r)) => break r,
+            Some(hpb::agent_message::Msg::Log(_)) => continue,
+            _ => return Err(Status::aborted("expected Ready after Welcome")),
+        }
+    };
+    let specs: Result<Vec<_>, _> = ready
+        .indicators
+        .iter()
+        .map(|s| fta_data::features::Spec::parse(s))
+        .collect();
+    match specs {
+        Ok(specs) => {
+            let columns = specs
+                .iter()
+                .flat_map(fta_data::features::Spec::labels)
+                .collect();
+            let widths = specs.iter().map(|s| s.def.outputs.len() as u32).collect();
+            send(
+                out,
+                hpb::host_message::Msg::Subscribed(hpb::Subscribed {
+                    columns,
+                    widths,
+                    error: String::new(),
+                }),
+            )
+            .await?;
+            Ok(specs)
+        }
+        Err(e) => {
+            let error = format!("{e:#}");
+            let _ = send(
+                out,
+                hpb::host_message::Msg::Subscribed(hpb::Subscribed {
+                    columns: Vec::new(),
+                    widths: Vec::new(),
+                    error: error.clone(),
+                }),
+            )
+            .await;
+            Err(Status::invalid_argument(format!(
+                "indicator subscription: {error}"
+            )))
+        }
+    }
+}
+
 /// What to start.
 pub(crate) struct Spawn<'a> {
     /// The agent binary.

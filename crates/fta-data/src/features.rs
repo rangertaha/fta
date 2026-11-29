@@ -115,6 +115,51 @@ pub fn compute_all(specs: &[Spec], bars: &[Bar]) -> (Vec<String>, Vec<Vec<f64>>)
     (labels, cols)
 }
 
+fn input(b: &Bar, name: &str) -> f64 {
+    let f = |v: i64| v as f64 / 1e9;
+    match name {
+        "open" => f(b.open.raw()),
+        "high" => f(b.high.raw()),
+        "low" => f(b.low.raw()),
+        "volume" => f(b.volume.raw()),
+        _ => f(b.close.raw()),
+    }
+}
+
+/// Indicator columns computed one bar at a time (live deployments). While the history fits in
+/// `max_history`, values equal [`compute_all`]'s for every causal indicator (the parity test in
+/// `fta-indicators`); look-ahead indicators stream their causal form either way.
+pub struct Live {
+    streams: Vec<(fta_indicators::stream::Stream, &'static [&'static str])>,
+}
+
+impl Live {
+    /// Streams for `specs`.
+    pub fn new(specs: &[Spec], max_history: usize) -> Result<Self> {
+        let streams = specs
+            .iter()
+            .map(|s| {
+                Ok((
+                    fta_indicators::stream::Stream::new(s.def.name, &s.params, max_history)
+                        .map_err(anyhow::Error::msg)?,
+                    s.def.inputs,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { streams })
+    }
+
+    /// Feeds one bar: every column's value at it (NaN while warming up).
+    pub fn update(&mut self, bar: &Bar) -> Vec<f64> {
+        let mut out = Vec::new();
+        for (stream, inputs) in &mut self.streams {
+            let x: Vec<f64> = inputs.iter().map(|i| input(bar, i)).collect();
+            out.extend(stream.update(&x));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

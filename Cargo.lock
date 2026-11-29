@@ -6165,6 +6165,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsi-revert"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fta-agent",
+]
+
+[[package]]
 name = "rstar"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
