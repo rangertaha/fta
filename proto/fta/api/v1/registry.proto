@@ -10,7 +10,38 @@ service RegistryService {
   rpc Publish(stream PublishRequest) returns (AgentVersion);
   // Published versions, newest first.
   rpc Versions(VersionsRequest) returns (VersionsResponse);
+  // Registers an Ed25519 publisher key for the calling principal.
+  rpc AddPublisherKey(AddPublisherKeyRequest) returns (PublisherKey);
+  // Every registered publisher key.
+  rpc PublisherKeys(PublisherKeysRequest) returns (PublisherKeysResponse);
+  // Removes one of the calling principal's keys: versions signed with it no longer run.
+  rpc RemovePublisherKey(RemovePublisherKeyRequest) returns (RemovePublisherKeyResponse);
 }
+
+message AddPublisherKeyRequest {
+  // The raw 32-byte Ed25519 public key, hex.
+  string public_key = 1;
+}
+
+message PublisherKey {
+  string principal = 1;
+  // The first 16 hex digits of the key's SHA-256.
+  string fingerprint = 2;
+  string public_key = 3;
+  int64 added_at_ns = 4;
+}
+
+message PublisherKeysRequest {}
+
+message PublisherKeysResponse {
+  repeated PublisherKey keys = 1;
+}
+
+message RemovePublisherKeyRequest {
+  string fingerprint = 1;
+}
+
+message RemovePublisherKeyResponse {}
 
 message PublishRequest {
   oneof msg {
@@ -26,6 +57,10 @@ message PublishHeader {
   uint64 size = 2;
   // SHA-256 of the binary (hex), checked after upload.
   string sha256 = 3;
+  // Ed25519 signature (hex) over fta_core::hash::agent_signing_payload, by a key the publishing
+  // principal registered.
+  string signature = 4;
+  string key_fingerprint = 5;
 }
 
 message AgentVersion {
@@ -39,6 +74,8 @@ message AgentVersion {
   string manifest_toml = 7;
   // The publish was a no-op: this exact version was already published.
   bool existing = 8;
+  // The publisher key that signed it.
+  string key_fingerprint = 9;
 }
 
 message VersionsRequest {

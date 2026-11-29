@@ -20,6 +20,7 @@ name = "ftad"
 path = "src/main.rs"
 
 [dependencies]
+ring.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 fta-core.workspace = true

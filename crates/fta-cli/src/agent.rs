@@ -402,21 +402,37 @@ pub fn cargo_release(dir: &Path, name: &str) -> Result<PathBuf> {
 pub fn version_json(v: &pb::AgentVersion) -> serde_json::Value {
     serde_json::json!({
         "name": v.name, "version": v.version, "ref": format!("{}@{}", v.name, v.version), "hash": v.hash,
-        "size": v.size, "publisher": v.publisher, "published_at_ns": v.published_at_ns, "existing": v.existing,
+        "size": v.size, "publisher": v.publisher, "published_at_ns": v.published_at_ns, "existing": v.existing, "key_fingerprint": v.key_fingerprint,
     })
 }
 
-/// Uploads a binary and manifest over `client`.
+/// Signs and uploads a binary and manifest (creating and registering this principal's publisher
+/// key on first use).
 pub async fn upload(
     client: &mut fta_rpc::api::v1::registry_service_client::RegistryServiceClient<rpc::Ch>,
+    principals: &mut fta_rpc::api::v1::principal_service_client::PrincipalServiceClient<rpc::Ch>,
     binary: &Path,
     manifest_toml: String,
+    quiet: bool,
 ) -> Result<pb::AgentVersion> {
     let bytes = fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
+    let m: toml::Value = toml::from_str(&manifest_toml).context("parsing agent.toml")?;
+    let field = |k: &str| {
+        m.get(k)
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+            .with_context(|| format!("agent.toml has no {k}"))
+    };
+    let (name, version) = (field("name")?, field("version")?);
+    let hash = fta_core::ContentHash::of(&bytes);
+    let (key, fingerprint) = crate::publisher::signing_key(client, principals, quiet).await?;
+    let signature = crate::publisher::sign(&key, &name, &version, &hash, &manifest_toml);
     let header = pb::PublishHeader {
         manifest_toml,
         size: bytes.len() as u64,
-        sha256: fta_core::ContentHash::of(&bytes).to_string(),
+        sha256: hash.to_string(),
+        signature,
+        key_fingerprint: fingerprint,
     };
     let mut msgs = vec![pb::PublishRequest {
         msg: Some(pb::publish_request::Msg::Header(header)),
@@ -465,8 +481,13 @@ async fn publish(t: &Target, path: PathBuf, manifest: Option<PathBuf>) -> Result
     })?;
     let (ch, b) = rpc::connect(t).await?;
     let mut client =
-        fta_rpc::api::v1::registry_service_client::RegistryServiceClient::with_interceptor(ch, b);
-    let v = upload(&mut client, &binary, manifest_toml).await?;
+        fta_rpc::api::v1::registry_service_client::RegistryServiceClient::with_interceptor(
+            ch.clone(),
+            b.clone(),
+        );
+    let mut principals =
+        fta_rpc::api::v1::principal_service_client::PrincipalServiceClient::with_interceptor(ch, b);
+    let v = upload(&mut client, &mut principals, &binary, manifest_toml, t.json).await?;
     if t.json {
         println!("{}", version_json(&v));
     } else if v.existing {

@@ -112,6 +112,12 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
                 "manifest": { "type": "string", "description": "Path of agent.toml (default: <dir>/agent.toml)." } },
                 "required": ["path"], "additionalProperties": false }),
         ),
+        Op::PublisherManage => (
+            "Publisher keys (Ed25519) that sign published agents: list them, or remove one of your own (versions it signed stop running). agent_publish creates and registers your key automatically.",
+            json!({ "type": "object", "properties": {
+                "remove": { "type": "string", "description": "Fingerprint of one of your keys to remove." } },
+                "additionalProperties": false }),
+        ),
         Op::AgentRead => (
             "List published agent versions (newest first), optionally for one agent.",
             json!({ "type": "object", "properties": { "name": { "type": "string" } }, "additionalProperties": false }),
@@ -695,10 +701,35 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
             };
             let manifest_toml = std::fs::read_to_string(&manifest)
                 .map_err(|e| format!("{}: {e}", manifest.display()))?;
-            let v = crate::agent::upload(&mut c.registry, &binary, manifest_toml)
-                .await
-                .map_err(|e| format!("{e:#}"))?;
+            let v = crate::agent::upload(
+                &mut c.registry,
+                &mut c.principals,
+                &binary,
+                manifest_toml,
+                true,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))?;
             crate::agent::version_json(&v)
+        }
+        Op::PublisherManage => {
+            if let Some(fp) = str_arg(args, "remove") {
+                c.registry
+                    .remove_publisher_key(pb::RemovePublisherKeyRequest {
+                        fingerprint: fp.to_owned(),
+                    })
+                    .await
+                    .map_err(e)?;
+                return Ok(json!({ "removed": fp }));
+            }
+            let keys = c
+                .registry
+                .publisher_keys(pb::PublisherKeysRequest {})
+                .await
+                .map_err(e)?
+                .into_inner()
+                .keys;
+            json!({ "keys": keys.iter().map(|k| json!({ "principal": k.principal, "fingerprint": k.fingerprint })).collect::<Vec<_>>() })
         }
         Op::AgentRead => {
             let vs = c

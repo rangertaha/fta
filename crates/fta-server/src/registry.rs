@@ -8,8 +8,11 @@
 //! - Only native Linux binaries (ELF) for now; `.ftab` bundles come with the bundle runner.
 //! - Backtests and deployments take `name@version` (or `name` for the latest), which, unlike a
 //!   server path, works for remote callers too.
-//! - Not yet: publisher signatures (ed25519 over manifest + hash) and network-wide replication
-//!   (M5). Until then every publish is authenticated by role and audited.
+//! - **Signatures**: every version is signed (Ed25519) by a key the publishing principal
+//!   registered (`pubkey/<fingerprint>`), over `fta_core::hash::agent_signing_payload` (name,
+//!   version, binary hash, manifest hash). The signature is checked on publish and again whenever
+//!   the agent is resolved to run, so removing a key stops its versions from running.
+//! - Not yet: network-wide replication (M5).
 
 use crate::identity::Identity;
 use fta_core::ContentHash;
@@ -24,6 +27,45 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status, Streaming};
 
 const AGENT: &str = "agent/";
+const PUBKEY: &str = "pubkey/";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct KeyRecord {
+    principal: String,
+    fingerprint: String,
+    public_key: String,
+    added_at_ns: i64,
+}
+
+impl KeyRecord {
+    fn pb(&self) -> pb::PublisherKey {
+        pb::PublisherKey {
+            principal: self.principal.clone(),
+            fingerprint: self.fingerprint.clone(),
+            public_key: self.public_key.clone(),
+            added_at_ns: self.added_at_ns,
+        }
+    }
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn verify(public_key_hex: &str, payload: &[u8], signature_hex: &str) -> bool {
+    let (Some(pk), Some(sig)) = (hex_decode(public_key_hex), hex_decode(signature_hex)) else {
+        return false;
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pk)
+        .verify(payload, &sig)
+        .is_ok()
+}
 /// The largest agent binary accepted.
 pub const MAX_SIZE: u64 = 512 * 1024 * 1024;
 
@@ -40,6 +82,22 @@ struct Record {
     publisher: String,
     published_at_ns: i64,
     manifest_toml: String,
+    #[serde(default)]
+    signature: String,
+    #[serde(default)]
+    key_fingerprint: String,
+}
+
+impl Record {
+    fn payload(&self) -> Vec<u8> {
+        let binary: ContentHash = self.hash.parse().unwrap_or(ContentHash::of(b""));
+        fta_core::hash::agent_signing_payload(
+            &self.name,
+            &self.version,
+            &binary,
+            &ContentHash::of(self.manifest_toml.as_bytes()),
+        )
+    }
 }
 
 impl Record {
@@ -53,6 +111,7 @@ impl Record {
             published_at_ns: self.published_at_ns,
             manifest_toml: self.manifest_toml.clone(),
             existing,
+            key_fingerprint: self.key_fingerprint.clone(),
         }
     }
 }
@@ -129,6 +188,21 @@ impl<K: KvStore + 'static, C: Clock + 'static> Registry<K, C> {
         }
     }
 
+    async fn key(&self, fingerprint: &str) -> Result<Option<KeyRecord>, Status> {
+        if fingerprint.is_empty() {
+            return Ok(None);
+        }
+        match self
+            .kv
+            .get(format!("{PUBKEY}{fingerprint}").as_bytes())
+            .await
+            .map_err(store_err)?
+        {
+            Some(v) => Ok(Some(serde_json::from_slice(&v).map_err(store_err)?)),
+            None => Ok(None),
+        }
+    }
+
     async fn records(&self, name: &str) -> Result<Vec<Record>, Status> {
         let prefix = if name.is_empty() {
             AGENT.to_owned()
@@ -172,6 +246,25 @@ impl<K: KvStore + 'static, C: Clock + 'static> Registry<K, C> {
                 "no published agent {reference} (fta agent versions lists them)"
             ))
         })?;
+        // Re-check the signature, and that its key is still registered (removed keys revoke).
+        if rec.signature.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "{}@{} is unsigned (published before signatures); publish it again",
+                rec.name, rec.version
+            )));
+        }
+        let key = self.key(&rec.key_fingerprint).await?.ok_or_else(|| {
+            Status::permission_denied(format!(
+                "{}@{} was signed with key {}, which has been removed",
+                rec.name, rec.version, rec.key_fingerprint
+            ))
+        })?;
+        if !verify(&key.public_key, &rec.payload(), &rec.signature) {
+            return Err(Status::data_loss(format!(
+                "{}@{}: the signature doesn't verify",
+                rec.name, rec.version
+            )));
+        }
         let path = self.dir.join(&rec.hash);
         // Re-check the blob: it is executed.
         let bytes = std::fs::read(&path)
@@ -229,6 +322,27 @@ impl<K: KvStore + 'static, C: Clock + 'static> Registry<K, C> {
         if !header.sha256.is_empty() && header.sha256 != hash {
             return Err(Status::data_loss("the upload doesn't match its SHA-256"));
         }
+        // The signature: by a key this publisher registered, over name, version, binary, manifest.
+        let signer = self
+            .key(&header.key_fingerprint)
+            .await?
+            .filter(|k| k.principal == publisher)
+            .ok_or_else(|| {
+                Status::permission_denied(format!(
+                    "unknown publisher key {:?} for {publisher}: register it (fta publisher keys)",
+                    header.key_fingerprint
+                ))
+            })?;
+        let binary: ContentHash = hash.parse().map_err(|_| Status::internal("hash"))?;
+        let payload = fta_core::hash::agent_signing_payload(
+            &manifest.name,
+            &manifest.version,
+            &binary,
+            &ContentHash::of(header.manifest_toml.as_bytes()),
+        );
+        if !verify(&signer.public_key, &payload, &header.signature) {
+            return Err(Status::permission_denied("the signature doesn't verify"));
+        }
         let key = format!("{AGENT}{}/{}", manifest.name, manifest.version);
         if let Some(v) = self.kv.get(key.as_bytes()).await.map_err(store_err)? {
             let rec: Record = serde_json::from_slice(&v).map_err(store_err)?;
@@ -260,6 +374,8 @@ impl<K: KvStore + 'static, C: Clock + 'static> Registry<K, C> {
             publisher: publisher.to_owned(),
             published_at_ns: self.id.now().raw(),
             manifest_toml: header.manifest_toml,
+            signature: header.signature,
+            key_fingerprint: signer.fingerprint,
         };
         self.kv
             .put(
@@ -330,6 +446,93 @@ impl<K: KvStore + 'static, C: Clock + 'static> RegistryService for RegistryApi<K
         result.map(Response::new)
     }
 
+    async fn add_publisher_key(
+        &self,
+        req: Request<pb::AddPublisherKeyRequest>,
+    ) -> Result<Response<pb::PublisherKey>, Status> {
+        let r = &self.0;
+        let (p, _) = r.id.authorize(&req, Op::PublisherManage).await?;
+        let pk = req.into_inner().public_key;
+        let bytes = hex_decode(&pk).filter(|b| b.len() == 32).ok_or_else(|| {
+            Status::invalid_argument("public_key must be 32 bytes of hex (Ed25519)")
+        })?;
+        let fingerprint = fta_core::hash::key_fingerprint(&bytes);
+        if let Some(existing) = r.key(&fingerprint).await? {
+            if existing.principal != p.name {
+                return Err(Status::already_exists(
+                    "this key belongs to another principal",
+                ));
+            }
+            return Ok(Response::new(existing.pb()));
+        }
+        let rec = KeyRecord {
+            principal: p.name.clone(),
+            fingerprint: fingerprint.clone(),
+            public_key: pk,
+            added_at_ns: r.id.now().raw(),
+        };
+        r.kv.put(
+            format!("{PUBKEY}{fingerprint}").as_bytes(),
+            &serde_json::to_vec(&rec).map_err(store_err)?,
+        )
+        .await
+        .map_err(store_err)?;
+        r.id.record(
+            &p.name,
+            Op::PublisherManage.name(),
+            Outcome::Allowed,
+            &format!("add key {fingerprint}"),
+        )
+        .await?;
+        Ok(Response::new(rec.pb()))
+    }
+
+    async fn publisher_keys(
+        &self,
+        req: Request<pb::PublisherKeysRequest>,
+    ) -> Result<Response<pb::PublisherKeysResponse>, Status> {
+        let r = &self.0;
+        r.id.authorize(&req, Op::AgentRead).await?;
+        let keys =
+            r.kv.scan_prefix(PUBKEY.as_bytes())
+                .await
+                .map_err(store_err)?
+                .into_iter()
+                .filter_map(|(_, v)| serde_json::from_slice::<KeyRecord>(&v).ok())
+                .map(|k| k.pb())
+                .collect();
+        Ok(Response::new(pb::PublisherKeysResponse { keys }))
+    }
+
+    async fn remove_publisher_key(
+        &self,
+        req: Request<pb::RemovePublisherKeyRequest>,
+    ) -> Result<Response<pb::RemovePublisherKeyResponse>, Status> {
+        let r = &self.0;
+        let (p, _) = r.id.authorize(&req, Op::PublisherManage).await?;
+        let fp = req.into_inner().fingerprint;
+        let key = r
+            .key(&fp)
+            .await?
+            .ok_or_else(|| Status::not_found(format!("no publisher key {fp}")))?;
+        if key.principal != p.name {
+            return Err(Status::permission_denied(
+                "you can only remove your own keys",
+            ));
+        }
+        r.kv.delete(format!("{PUBKEY}{fp}").as_bytes())
+            .await
+            .map_err(store_err)?;
+        r.id.record(
+            &p.name,
+            Op::PublisherManage.name(),
+            Outcome::Allowed,
+            &format!("remove key {fp}"),
+        )
+        .await?;
+        Ok(Response::new(pb::RemovePublisherKeyResponse {}))
+    }
+
     async fn versions(
         &self,
         req: Request<pb::VersionsRequest>,
@@ -361,5 +564,25 @@ mod tests {
         v.sort_by_key(|x| std::cmp::Reverse(version_key(x)));
         assert_eq!(v, ["1.10.0", "1.2.0", "1.2.0-rc.1", "0.9.9"]);
         assert!(valid_name("ref-trend") && !valid_name("Ref"));
+        // Ed25519 round trip with ring, as client and server use it.
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        use ring::signature::KeyPair;
+        let pk: String = kp
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let sig: String = kp
+            .sign(b"payload")
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(verify(&pk, b"payload", &sig));
+        assert!(!verify(&pk, b"other", &sig));
+        assert!(!verify(&pk, b"payload", "00"));
     }
 }
