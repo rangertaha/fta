@@ -1,0 +1,11 @@
+# `fta agent publish examples/rsi-revert`
+name = "rsi-revert"
+version = "0.1.0"
+kind = "native"
+modes = ["backtest", "paper", "live"]
+
+[params]
+rsi = { type = "int", min = 2, max = 200, default = 14 }
+entry = { type = "float", min = 0.0, max = 100.0, default = 30.0 }
+exit = { type = "float", min = 0.0, max = 100.0, default = 55.0 }
+qty = { type = "float", min = 0.0, default = 1.0 }

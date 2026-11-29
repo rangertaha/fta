@@ -192,6 +192,9 @@ async fn drive(
         }),
     )
     .await?;
+    // Ta.Compute: the causal series over the whole run, computed once.
+    let specs = crate::agent_host::await_ready(&mut inbound, &out, &hello).await?;
+    let (_, columns) = fta_data::features::compute_all(&specs, bars);
     let mut bt = Backtest::new(cfg);
     for (i, bar) in bars.iter().enumerate() {
         if let Some(f) = bt.on_open(bar) {
@@ -221,6 +224,7 @@ async fn drive(
                 low: bar.low.raw(),
                 close: bar.close.raw(),
                 volume: bar.volume.raw(),
+                indicators: columns.iter().map(|c| c[i]).collect(),
             }),
         )
         .await?;

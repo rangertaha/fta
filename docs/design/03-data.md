@@ -231,7 +231,13 @@ Every provider's bars go through one function (`fta-data::sync::canonicalize`) b
   - `fta data indicators [search] [--group]`;
   - `fta data query "SELECT …, rsi(close, 14) OVER (PARTITION BY instrument_id ORDER BY ts_event) FROM ohlcv …"`, which is read-only: DDL, DML and statements are refused;
   - MCP `data_read` with `indicators`, `catalog` and `sql`.
-- **Agents**: MIT agents can't link the AGPL library. They keep `fta-ta`'s incremental indicators in-process, and will reach the full library through the host's `Ta.Compute`.
+- **Agents (Ta.Compute, built)**: MIT agents can't link the AGPL library, so they get it through the host.
+  - **Subscribe**: in `on_start`, `let rsi = ctx.indicator("rsi:14")`.
+  - **Read**: in `on_bar`, `ctx.value(rsi)` and `ctx.output(bands, 2)`.
+  - **Protocol**: `Hello.ready` → `Ready{indicators}` → `Subscribed{columns, widths}`. Each `Bar` then carries `indicators`, causal and identical to `--ind` and SQL.
+  - **Backtests** compute the series once. **Deployments** stream it, warmed up on up to 5,000 earlier bars, so restarts are warm at once.
+  - **Example**: `examples/rsi-revert`.
+  - **Compatibility**: older SDKs (no `ready`) get no indicators, and nothing breaks.
 
 ### 4.2 Data for training and testing (developer experience)
 **The canonical data exists to train and test agents.** Humans (CLI, Python) and AI developers (MCP) get it the same way: discover it, pin it, split it, build features and labels, then use it locally or on servers.

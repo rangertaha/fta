@@ -1656,3 +1656,72 @@ fn publish_then_backtest_and_deploy_by_reference() {
     );
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+#[test]
+fn agents_use_server_side_indicators() {
+    let Some(ftad) = ftad_path() else {
+        skip("ftad");
+        return;
+    };
+    let agent = PathBuf::from(env!("CARGO_BIN_EXE_fta"))
+        .parent()
+        .unwrap()
+        .join("rsi-revert");
+    if !agent.is_file() {
+        skip("rsi-revert");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+    let run = || {
+        let o = fta(
+            tmp.path(),
+            &ftad,
+            &["--json", "test", agent.to_str().unwrap()],
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_str::<serde_json::Value>(stdout(&o).trim()).unwrap()
+    };
+    let a = run();
+    assert_eq!(a["agent"], "rsi-revert");
+    assert!(
+        a["metrics"]["fills"].as_u64().unwrap() > 0,
+        "RSI and the bands arrived and the strategy traded: {a}"
+    );
+    assert_eq!(run()["metrics"], a["metrics"], "deterministic");
+
+    // Live: indicators stream to a deployment too.
+    let d = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "agent",
+            "deploy",
+            "rev",
+            agent.to_str().unwrap(),
+            "--dataset",
+            "synthetic:bars=400",
+            "--interval-ms",
+            "5",
+        ],
+    );
+    assert!(d.status.success(), "{}", String::from_utf8_lossy(&d.stderr));
+    let v = wait_deployment(tmp.path(), &ftad, "rev", 30, "bars to flow", |v| {
+        v["bars"].as_u64().unwrap_or(0) > 100
+    });
+    assert_eq!(
+        (v["state"].as_str(), v["restarts"].as_u64()),
+        (Some("running"), Some(0)),
+        "{v}"
+    );
+    assert!(
+        fta(tmp.path(), &ftad, &["agent", "rm", "rev"])
+            .status
+            .success()
+    );
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}

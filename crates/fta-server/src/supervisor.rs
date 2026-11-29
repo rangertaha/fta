@@ -36,6 +36,8 @@ const DEPLOY: &str = "deploy/";
 /// Restart intensity: more than this many restarts within [`INTENSITY_WINDOW_S`] fails the deployment.
 const MAX_RESTARTS: usize = 5;
 const INTENSITY_WINDOW_S: i64 = 300;
+/// History kept by live indicator streams (and replayed to warm them up after a restart).
+const WARMUP: usize = 5_000;
 
 fn store_err(e: impl std::fmt::Display) -> Status {
     Status::unavailable(format!("state store: {e}"))
@@ -455,7 +457,9 @@ async fn feed(
     dead_man: Duration,
 ) -> Exit {
     let Session {
-        mut inbound, out, ..
+        mut inbound,
+        out,
+        hello,
     } = session;
     let instrument = bars.first().map(|b| b.instrument_id.clone());
     let positions = instrument
@@ -475,6 +479,22 @@ async fn feed(
     };
     if let Err(s) = send(&out, hpb::host_message::Msg::Welcome(welcome)).await {
         return Exit::Failed(s.message().to_owned());
+    }
+    // Ta.Compute: live streams, warmed up on the bars before the cursor so a restarted agent has
+    // warm indicators at once.
+    let specs = match crate::agent_host::await_ready(&mut inbound, &out, &hello).await {
+        Ok(s) => s,
+        Err(s) => return Exit::Failed(s.message().to_owned()),
+    };
+    let mut ta = match fta_data::features::Live::new(&specs, WARMUP) {
+        Ok(l) => l,
+        Err(e) => return Exit::Failed(format!("{e:#}")),
+    };
+    if !specs.is_empty() && !bars.is_empty() {
+        let n = bars.len() as u64;
+        for j in cursor.saturating_sub(WARMUP as u64)..*cursor {
+            ta.update(&bars[(j % n) as usize]);
+        }
     }
     let mut tick = tokio::time::interval(Duration::from_millis(u64::from(
         spec.bar_interval_ms.max(1),
@@ -518,6 +538,7 @@ async fn feed(
                     low: bar.low.raw(),
                     close: bar.close.raw(),
                     volume: bar.volume.raw(),
+                    indicators: if specs.is_empty() { Vec::new() } else { ta.update(&bar) },
                 };
                 if let Err(s) = send(&out, hpb::host_message::Msg::Bar(b)).await {
                     return Exit::Failed(s.message().to_owned());

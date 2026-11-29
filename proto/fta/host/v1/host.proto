@@ -16,6 +16,7 @@ message AgentMessage {
     BarrierAck ack = 2;
     Log log = 3;
     CommandReply reply = 4;
+    Ready ready = 5;
   }
 }
 
@@ -27,6 +28,7 @@ message HostMessage {
     Barrier barrier = 4;
     Stop stop = 5;
     Command command = 6;
+    Subscribed subscribed = 7;
   }
 }
 
@@ -36,6 +38,24 @@ message Hello {
   string sdk_version = 2;
   // Per-instance token from FTA_HOST_TOKEN.
   string token = 3;
+  // The agent sends Ready after Welcome, and the host waits for it before the first event
+  // (SDKs before Ta.Compute don't, and get no indicators).
+  bool ready = 4;
+}
+
+// After Welcome and the strategy's on_start: the server-side indicators it wants on every bar
+// (Ta.Compute, the full fta-indicators library), as specs like "rsi:14" or "bbands:20:2:2".
+message Ready {
+  repeated string indicators = 1;
+}
+
+// The host's answer to Ready: one label per indicator output (Bar.indicators is in this order),
+// and how many outputs each requested spec has. A non-empty error means the request was refused
+// (e.g. an unknown indicator); the host then stops the session.
+message Subscribed {
+  repeated string columns = 1;
+  repeated uint32 widths = 2;
+  string error = 3;
 }
 
 message Welcome {
@@ -80,6 +100,9 @@ message Bar {
   int64 low = 6;
   int64 close = 7;
   int64 volume = 8;
+  // Subscribed indicator values at this bar (causal: what was knowable at its close), in
+  // Subscribed.columns order; NaN while warming up.
+  repeated double indicators = 9;
 }
 
 message Fill {
