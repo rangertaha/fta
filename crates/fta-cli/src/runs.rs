@@ -13,7 +13,7 @@ use std::process::ExitCode;
 /// Arguments of `fta test`.
 #[derive(clap::Args, Debug)]
 pub struct TestArgs {
-    /// The agent binary (e.g. target/debug/ref-trend).
+    /// The agent: a binary (e.g. target/debug/ref-trend), or a published `name@version` / `name`.
     pub agent: PathBuf,
     /// Dataset: "dev" (bundled synthetic BTC-USD, 2 years hourly) or "synthetic:seed=N,bars=N".
     #[arg(long, default_value = "dev")]
@@ -135,14 +135,37 @@ async fn client(t: &Target) -> Result<RunServiceClient<rpc::Ch>> {
 }
 
 /// `fta test`.
+/// An agent argument: an existing file (sent as a server path), or a published reference.
+/// Returns `(agent_path, agent_ref)`, one of them empty.
+pub fn agent_arg(arg: &std::path::Path) -> Result<(String, String)> {
+    if arg.is_file() {
+        return Ok((
+            std::fs::canonicalize(arg)?.display().to_string(),
+            String::new(),
+        ));
+    }
+    let s = arg.to_string_lossy();
+    let name = s.split('@').next().unwrap_or_default();
+    let ok = !s.contains('/')
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    if ok {
+        Ok((String::new(), s.into_owned()))
+    } else {
+        bail!("{s} is neither an agent binary nor a published agent (name@version)")
+    }
+}
+
 pub async fn test(a: TestArgs, t: &Target) -> Result<ExitCode> {
-    let agent = std::fs::canonicalize(&a.agent)
-        .with_context(|| format!("agent binary {} not found", a.agent.display()))?;
+    let (agent_path, agent_ref) = agent_arg(&a.agent)?;
     let params = parse_params(&a.params)?;
     let r = client(t)
         .await?
         .backtest(pb::BacktestRequest {
-            agent_path: agent.display().to_string(),
+            agent_path,
+            agent_ref,
             dataset: a.dataset,
             params_json: params.to_string(),
             initial_cash: 0,

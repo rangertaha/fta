@@ -1439,3 +1439,140 @@ fn massive_backfill_then_backtest_on_lake_data() {
     assert!(audit.contains("data.sync"), "{audit}");
     assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
 }
+
+#[test]
+fn publish_then_backtest_and_deploy_by_reference() {
+    let (Some(ftad), Some(agent)) = (ftad_path(), ref_trend_path()) else {
+        skip("ftad or ref-trend");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        fta(tmp.path(), &ftad, &["server", "start"])
+            .status
+            .success()
+    );
+    let manifest =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ref-trend/agent.toml");
+    let publish = |bin: &Path, m: &Path| {
+        fta(
+            tmp.path(),
+            &ftad,
+            &[
+                "--json",
+                "agent",
+                "publish",
+                bin.to_str().unwrap(),
+                "--manifest",
+                m.to_str().unwrap(),
+            ],
+        )
+    };
+
+    let p = publish(&agent, &manifest);
+    assert!(p.status.success(), "{}", String::from_utf8_lossy(&p.stderr));
+    let v: serde_json::Value = serde_json::from_str(stdout(&p).trim()).unwrap();
+    assert_eq!(
+        (v["ref"].as_str(), v["existing"].as_bool()),
+        (Some("ref-trend@0.1.0"), Some(false))
+    );
+
+    // Same binary again: a no-op. A different binary under the same version: refused.
+    let again: serde_json::Value =
+        serde_json::from_str(stdout(&publish(&agent, &manifest)).trim()).unwrap();
+    assert_eq!(again["existing"], true);
+    let other = PathBuf::from(env!("CARGO_BIN_EXE_fta"));
+    let clash = publish(&other, &manifest);
+    assert!(!clash.status.success());
+    assert!(
+        String::from_utf8_lossy(&clash.stderr).contains("immutable"),
+        "{}",
+        String::from_utf8_lossy(&clash.stderr)
+    );
+    // Not an executable.
+    let not_elf = tmp.path().join("x.sh");
+    std::fs::write(&not_elf, "#!/bin/sh\n").unwrap();
+    assert!(!publish(&not_elf, &manifest).status.success());
+
+    let vs = fta(tmp.path(), &ftad, &["--json", "agent", "versions"]);
+    let vs: serde_json::Value = serde_json::from_str(stdout(&vs).trim()).unwrap();
+    assert_eq!(vs["versions"].as_array().unwrap().len(), 1);
+
+    // Backtest by reference (works for remote callers too, unlike a path).
+    let t = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "test",
+            "ref-trend@0.1.0",
+            "--dataset",
+            "synthetic:bars=500",
+            "-p",
+            "fast=5",
+            "-p",
+            "slow=20",
+        ],
+    );
+    assert!(t.status.success(), "{}", String::from_utf8_lossy(&t.stderr));
+    let r: serde_json::Value = serde_json::from_str(stdout(&t).trim()).unwrap();
+    assert_eq!(r["agent"], "ref-trend");
+    assert_eq!(r["agent_hash"], v["hash"]);
+    let latest = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "test",
+            "ref-trend",
+            "--dataset",
+            "synthetic:bars=200",
+        ],
+    );
+    assert!(
+        latest.status.success(),
+        "name alone means the latest version"
+    );
+    assert!(
+        !fta(tmp.path(), &ftad, &["test", "ref-trend@9.9.9"])
+            .status
+            .success()
+    );
+
+    // Deploy by reference: pinned to the exact version.
+    let d = fta(
+        tmp.path(),
+        &ftad,
+        &[
+            "--json",
+            "agent",
+            "deploy",
+            "bot",
+            "ref-trend",
+            "--dataset",
+            "synthetic:bars=300",
+            "--interval-ms",
+            "20",
+        ],
+    );
+    assert!(d.status.success(), "{}", String::from_utf8_lossy(&d.stderr));
+    let dv: serde_json::Value = serde_json::from_str(stdout(&d).trim()).unwrap();
+    assert_eq!(dv["agent"], "ref-trend");
+    assert_eq!(
+        dv["agent_ref"], "ref-trend@0.1.0",
+        "pinned to the exact version"
+    );
+    assert!(
+        fta(tmp.path(), &ftad, &["agent", "rm", "bot"])
+            .status
+            .success()
+    );
+
+    let audit = stdout(&fta(tmp.path(), &ftad, &["audit", "ls", "-n", "100"]));
+    assert_eq!(
+        audit.matches("agent.publish").count(),
+        4,
+        "every publish is audited:\n{audit}"
+    );
+    assert!(fta(tmp.path(), &ftad, &["server", "stop"]).status.success());
+}

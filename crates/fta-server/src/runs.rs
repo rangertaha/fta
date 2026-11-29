@@ -91,6 +91,8 @@ pub struct RunApi<K: KvStore, C: Clock> {
     pub(crate) socket_dir: PathBuf,
     /// The agent sandbox (probed at startup).
     pub(crate) sandbox: crate::sandbox::Sandbox,
+    /// Published agents (`agent_ref`).
+    pub(crate) registry: Arc<crate::registry::Registry<K, C>>,
 }
 
 impl<K: KvStore, C: Clock> Clone for RunApi<K, C> {
@@ -101,6 +103,7 @@ impl<K: KvStore, C: Clock> Clone for RunApi<K, C> {
             data_dir: self.data_dir.clone(),
             socket_dir: self.socket_dir.clone(),
             sandbox: self.sandbox.clone(),
+            registry: self.registry.clone(),
         }
     }
 }
@@ -277,7 +280,11 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunApi<K, C> {
         principal: &str,
         r: pb::BacktestRequest,
     ) -> Result<StoredRun, Status> {
-        let agent_path = PathBuf::from(&r.agent_path);
+        let agent_path = if r.agent_ref.is_empty() {
+            PathBuf::from(&r.agent_path)
+        } else {
+            self.registry.resolve(&r.agent_ref).await?.path
+        };
         if !agent_path.is_absolute() || !agent_path.is_file() {
             return Err(Status::invalid_argument(format!(
                 "agent_path must be an absolute path to a file: {:?}",
@@ -360,7 +367,7 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunService for RunApi<K, C> {
         req: Request<pb::BacktestRequest>,
     ) -> Result<Response<pb::RunReport>, Status> {
         let (p, by) = self.id.authorize(&req, Op::RunBacktest).await?;
-        if by == AuthenticatedBy::Certificate {
+        if by == AuthenticatedBy::Certificate && req.get_ref().agent_ref.is_empty() {
             self.id
                 .record(
                     &p.name,
@@ -370,13 +377,17 @@ impl<K: KvStore + 'static, C: Clock + 'static> RunService for RunApi<K, C> {
                 )
                 .await?;
             return Err(Status::permission_denied(
-                "remote callers can't run agent binaries by path; publish the agent instead (coming in M2c)",
+                "remote callers can't run agent binaries by path; publish the agent (fta agent publish) and use agent_ref",
             ));
         }
         let r = req.into_inner();
         let detail = format!(
             "{} on {}",
-            r.agent_path,
+            if r.agent_ref.is_empty() {
+                &r.agent_path
+            } else {
+                &r.agent_ref
+            },
             if r.dataset.is_empty() {
                 "dev"
             } else {

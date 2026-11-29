@@ -97,12 +97,24 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
         Op::RunBacktest => (
             "Backtest an agent binary on a dataset (developer role). Fills happen at the next bar's open; the report includes return, max drawdown, Sharpe, fills and the run manifest (agent hash, dataset, params, costs).",
             json!({ "type": "object", "properties": {
-                "agent_path": { "type": "string", "description": "Absolute path of the agent binary on the server's machine." },
-                "dataset": { "type": "string", "default": "dev", "description": "\"dev\" or \"synthetic:seed=N,bars=N\"." },
+                "agent_path": { "type": "string", "description": "Absolute path of the agent binary on the server's machine (local servers only)." },
+                "agent_ref": { "type": "string", "description": "A published agent: name@version, or name for its latest version (see agent_read)." },
+                "dataset": { "type": "string", "default": "dev", "description": "\"dev\", \"synthetic:seed=N,bars=N\", or \"lake:<SYMBOL.VENUE>:<1m|1h|1d>:<from>..<to>[@source]\"." },
                 "params": { "type": "object", "description": "Strategy parameters, e.g. {\"fast\": 10, \"slow\": 40}." },
                 "fee_bps": { "type": "integer", "minimum": 0, "default": 10 },
                 "slippage_bps": { "type": "integer", "minimum": 0, "default": 5 } },
-                "required": ["agent_path"], "additionalProperties": false }),
+                "additionalProperties": false }),
+        ),
+        Op::AgentPublish => (
+            "Publish an agent to the server's registry (developer role): a project directory on this machine (built in release mode, with its agent.toml) or a binary plus manifest. Versions are immutable; returns name@version for run_backtest / deploy_manage agent_ref.",
+            json!({ "type": "object", "properties": {
+                "path": { "type": "string", "description": "Project directory or binary, on the machine running fta mcp." },
+                "manifest": { "type": "string", "description": "Path of agent.toml (default: <dir>/agent.toml)." } },
+                "required": ["path"], "additionalProperties": false }),
+        ),
+        Op::AgentRead => (
+            "List published agent versions (newest first), optionally for one agent.",
+            json!({ "type": "object", "properties": { "name": { "type": "string" } }, "additionalProperties": false }),
         ),
         Op::RunRead => (
             "Read run reports: one run by id, or the most recent runs (newest first).",
@@ -123,7 +135,8 @@ fn tool_spec(op: Op) -> (&'static str, Value) {
             json!({ "type": "object", "properties": {
                 "action": { "type": "string", "enum": ["deploy", "stop", "start", "remove"] },
                 "name": { "type": "string" },
-                "agent_path": { "type": "string", "description": "deploy: absolute path of the agent binary on the server's machine." },
+                "agent_path": { "type": "string", "description": "deploy: absolute path of the agent binary on the server's machine (local servers only)." },
+                "agent_ref": { "type": "string", "description": "deploy: a published agent, name@version or name (latest); pinned at deploy time." },
                 "params": { "type": "object" },
                 "dataset": { "type": "string", "default": "dev", "description": "deploy: dataset replayed as the live feed." },
                 "bar_interval_ms": { "type": "integer", "minimum": 1, "default": 1000 } },
@@ -194,6 +207,7 @@ struct Clients {
     runs: RunServiceClient<Ch>,
     deployments: DeploymentServiceClient<Ch>,
     data: DataServiceClient<Ch>,
+    registry: fta_rpc::api::v1::registry_service_client::RegistryServiceClient<Ch>,
 }
 
 impl Clients {
@@ -207,7 +221,11 @@ impl Clients {
             remote: RemoteServiceClient::with_interceptor(ch.clone(), b.clone()),
             runs: RunServiceClient::with_interceptor(ch.clone(), b.clone()),
             deployments: DeploymentServiceClient::with_interceptor(ch.clone(), b.clone()),
-            data: DataServiceClient::with_interceptor(ch, b),
+            data: DataServiceClient::with_interceptor(ch.clone(), b.clone()),
+            registry:
+                fta_rpc::api::v1::registry_service_client::RegistryServiceClient::with_interceptor(
+                    ch, b,
+                ),
         }
     }
 }
@@ -343,13 +361,16 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
             json!({ "certs": certs.iter().map(|x| json!({ "principal": x.principal, "fingerprint": x.fingerprint })).collect::<Vec<_>>() })
         }
         Op::RunBacktest => {
-            let agent_path = str_arg(args, "agent_path")
-                .ok_or("missing required argument: agent_path")?
-                .to_owned();
+            let agent_path = str_arg(args, "agent_path").unwrap_or_default().to_owned();
+            let agent_ref = str_arg(args, "agent_ref").unwrap_or_default().to_owned();
+            if agent_path.is_empty() == agent_ref.is_empty() {
+                return Err("give exactly one of agent_path and agent_ref".into());
+            }
             let r = c
                 .runs
                 .backtest(pb::BacktestRequest {
                     agent_path,
+                    agent_ref,
                     dataset: str_arg(args, "dataset").unwrap_or("dev").to_owned(),
                     params_json: args
                         .get("params")
@@ -413,9 +434,8 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                 "deploy" => {
                     d.deploy(pb::DeployRequest {
                         name,
-                        agent_path: str_arg(args, "agent_path")
-                            .ok_or("deploy needs agent_path")?
-                            .to_owned(),
+                        agent_path: str_arg(args, "agent_path").unwrap_or_default().to_owned(),
+                        agent_ref: str_arg(args, "agent_ref").unwrap_or_default().to_owned(),
                         params_json: args
                             .get("params")
                             .cloned()
@@ -610,6 +630,54 @@ async fn call_tool(c: &mut Clients, name: &str, args: &Value) -> Result<Value, S
                         .entries,
                 ),
             }
+        }
+        Op::AgentPublish => {
+            let path = std::path::PathBuf::from(
+                str_arg(args, "path").ok_or("missing required argument: path")?,
+            );
+            let (binary, manifest) = if path.is_dir() {
+                let m = str_arg(args, "manifest")
+                    .map_or_else(|| path.join("agent.toml"), std::path::PathBuf::from);
+                let text =
+                    std::fs::read_to_string(&m).map_err(|e| format!("{}: {e}", m.display()))?;
+                let v: toml::Value =
+                    toml::from_str(&text).map_err(|e| format!("{}: {e}", m.display()))?;
+                let name = v
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .ok_or("agent.toml has no name")?
+                    .to_owned();
+                (
+                    crate::agent::cargo_release(&path, &name).map_err(|e| format!("{e:#}"))?,
+                    m,
+                )
+            } else {
+                (
+                    path,
+                    std::path::PathBuf::from(
+                        str_arg(args, "manifest")
+                            .ok_or("a binary needs manifest (its agent.toml)")?,
+                    ),
+                )
+            };
+            let manifest_toml = std::fs::read_to_string(&manifest)
+                .map_err(|e| format!("{}: {e}", manifest.display()))?;
+            let v = crate::agent::upload(&mut c.registry, &binary, manifest_toml)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            crate::agent::version_json(&v)
+        }
+        Op::AgentRead => {
+            let vs = c
+                .registry
+                .versions(pb::VersionsRequest {
+                    name: str_arg(args, "name").unwrap_or_default().to_owned(),
+                })
+                .await
+                .map_err(e)?
+                .into_inner()
+                .versions;
+            json!({ "versions": vs.iter().map(crate::agent::version_json).collect::<Vec<_>>() })
         }
         Op::RunRead => match str_arg(args, "run_id") {
             Some(id) => crate::runs::report_json(

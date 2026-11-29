@@ -47,7 +47,7 @@ pub enum AgentCmd {
     Deploy {
         /// Deployment name.
         name: String,
-        /// The agent binary.
+        /// The agent: a binary, or a published `name@version` / `name` (latest).
         agent: PathBuf,
         /// A parameter, `name=value` (repeatable).
         #[arg(long = "param", short = 'p')]
@@ -58,6 +58,21 @@ pub enum AgentCmd {
         /// Milliseconds between bars of the replayed feed.
         #[arg(long, default_value_t = 1000)]
         interval_ms: u32,
+    },
+    /// Publish an agent to the server's registry: a project directory (built in release mode,
+    /// with its agent.toml) or a binary with --manifest. Versions are immutable.
+    Publish {
+        /// Project directory or binary (default: current directory).
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// The agent.toml (default: <dir>/agent.toml, or ./agent.toml for a binary).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Published agent versions, newest first.
+    Versions {
+        /// Only this agent.
+        name: Option<String>,
     },
     /// List deployments.
     Ls,
@@ -320,6 +335,7 @@ async fn dev(
                         fee_bps: 10,
                         slippage_bps: 5,
                         use_default_costs: false,
+                        agent_ref: String::new(),
                     })
                     .await;
                 match r {
@@ -364,6 +380,151 @@ async fn dev(
     }
 }
 
+/// Builds an agent project in release mode and returns its binary.
+pub fn cargo_release(dir: &Path, name: &str) -> Result<PathBuf> {
+    let status =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+            .args(["build", "--release", "--quiet", "--manifest-path"])
+            .arg(dir.join("Cargo.toml"))
+            .status()
+            .context("running cargo build --release")?;
+    if !status.success() {
+        bail!("release build failed");
+    }
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join("target"));
+    let bin = target.join("release").join(name);
+    fs::canonicalize(&bin).with_context(|| format!("built binary not found at {}", bin.display()))
+}
+
+/// The JSON shape of a published version.
+pub fn version_json(v: &pb::AgentVersion) -> serde_json::Value {
+    serde_json::json!({
+        "name": v.name, "version": v.version, "ref": format!("{}@{}", v.name, v.version), "hash": v.hash,
+        "size": v.size, "publisher": v.publisher, "published_at_ns": v.published_at_ns, "existing": v.existing,
+    })
+}
+
+/// Uploads a binary and manifest over `client`.
+pub async fn upload(
+    client: &mut fta_rpc::api::v1::registry_service_client::RegistryServiceClient<rpc::Ch>,
+    binary: &Path,
+    manifest_toml: String,
+) -> Result<pb::AgentVersion> {
+    let bytes = fs::read(binary).with_context(|| format!("reading {}", binary.display()))?;
+    let header = pb::PublishHeader {
+        manifest_toml,
+        size: bytes.len() as u64,
+        sha256: fta_core::ContentHash::of(&bytes).to_string(),
+    };
+    let mut msgs = vec![pb::PublishRequest {
+        msg: Some(pb::publish_request::Msg::Header(header)),
+    }];
+    msgs.extend(bytes.chunks(1 << 20).map(|c| pb::PublishRequest {
+        msg: Some(pb::publish_request::Msg::Chunk(c.to_vec())),
+    }));
+    Ok(client
+        .publish(tokio_stream::iter(msgs))
+        .await
+        .map_err(status_err)?
+        .into_inner())
+}
+
+async fn publish(t: &Target, path: PathBuf, manifest: Option<PathBuf>) -> Result<ExitCode> {
+    let (binary, manifest_path) = if path.is_dir() {
+        let m = manifest.unwrap_or_else(|| path.join("agent.toml"));
+        let text = fs::read_to_string(&m).with_context(|| {
+            format!(
+                "{} not found (agent projects have an agent.toml)",
+                m.display()
+            )
+        })?;
+        let v: toml::Value =
+            toml::from_str(&text).with_context(|| format!("parsing {}", m.display()))?;
+        let name = v
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .context("agent.toml has no name")?
+            .to_owned();
+        if !t.json {
+            eprintln!("building {name} (release)…");
+        }
+        (cargo_release(&path, &name)?, m)
+    } else {
+        (
+            path.clone(),
+            manifest.unwrap_or_else(|| PathBuf::from("agent.toml")),
+        )
+    };
+    let manifest_toml = fs::read_to_string(&manifest_path).with_context(|| {
+        format!(
+            "manifest {} not found (pass --manifest)",
+            manifest_path.display()
+        )
+    })?;
+    let (ch, b) = rpc::connect(t).await?;
+    let mut client =
+        fta_rpc::api::v1::registry_service_client::RegistryServiceClient::with_interceptor(ch, b);
+    let v = upload(&mut client, &binary, manifest_toml).await?;
+    if t.json {
+        println!("{}", version_json(&v));
+    } else if v.existing {
+        println!(
+            "{}@{} is already published with this exact binary ({})",
+            v.name,
+            v.version,
+            &v.hash[..12]
+        );
+    } else {
+        println!(
+            "published {}@{} ({}, {:.1} MiB)",
+            v.name,
+            v.version,
+            &v.hash[..12],
+            v.size as f64 / 1_048_576.0
+        );
+        println!(
+            "  fta test {}@{}  ·  fta agent deploy <name> {}@{}",
+            v.name, v.version, v.name, v.version
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn versions(t: &Target, name: Option<String>) -> Result<ExitCode> {
+    use fta_rpc::api::v1::registry_service_client::RegistryServiceClient;
+    let (ch, b) = rpc::connect(t).await?;
+    let vs = RegistryServiceClient::with_interceptor(ch, b)
+        .versions(pb::VersionsRequest {
+            name: name.unwrap_or_default(),
+        })
+        .await
+        .map_err(status_err)?
+        .into_inner()
+        .versions;
+    if t.json {
+        println!(
+            "{}",
+            serde_json::json!({ "versions": vs.iter().map(version_json).collect::<Vec<_>>() })
+        );
+    } else if vs.is_empty() {
+        println!("nothing published yet (fta agent publish)");
+    } else {
+        println!("{:<28} {:<14} {:>9}  PUBLISHER", "AGENT", "SHA-256", "SIZE");
+        for v in &vs {
+            println!(
+                "{:<28} {:<14} {:>8.1}M  {}",
+                format!("{}@{}", v.name, v.version),
+                &v.hash[..12],
+                v.size as f64 / 1_048_576.0,
+                v.publisher
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `fta agent …`.
 pub async fn run(cmd: AgentCmd, t: &Target) -> Result<ExitCode> {
     match cmd {
@@ -385,6 +546,8 @@ pub async fn run(cmd: AgentCmd, t: &Target) -> Result<ExitCode> {
             dataset,
             interval_ms,
         } => crate::deploy::deploy(t, name, agent, params, dataset, interval_ms).await,
+        AgentCmd::Publish { path, manifest } => publish(t, path, manifest).await,
+        AgentCmd::Versions { name } => versions(t, name).await,
         AgentCmd::Ls => crate::deploy::ls(t).await,
         AgentCmd::Status { name } => crate::deploy::lifecycle(t, "status", name).await,
         AgentCmd::Stop { name } => crate::deploy::lifecycle(t, "stop", name).await,

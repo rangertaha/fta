@@ -1,0 +1,51 @@
+// fta client API: the agent registry, published agent binaries (fta.api.v1).
+syntax = "proto3";
+
+package fta.api.v1;
+
+service RegistryService {
+  // Uploads an agent binary and its manifest: the first message is the header, then chunks.
+  // Versions are immutable: the same name@version with the same binary is a no-op, with a
+  // different binary an error.
+  rpc Publish(stream PublishRequest) returns (AgentVersion);
+  // Published versions, newest first.
+  rpc Versions(VersionsRequest) returns (VersionsResponse);
+}
+
+message PublishRequest {
+  oneof msg {
+    PublishHeader header = 1;
+    bytes chunk = 2;
+  }
+}
+
+message PublishHeader {
+  // The agent.toml manifest (name, version, …).
+  string manifest_toml = 1;
+  // Total binary size in bytes.
+  uint64 size = 2;
+  // SHA-256 of the binary (hex), checked after upload.
+  string sha256 = 3;
+}
+
+message AgentVersion {
+  string name = 1;
+  string version = 2;
+  // SHA-256 of the binary (hex).
+  string hash = 3;
+  uint64 size = 4;
+  string publisher = 5;
+  int64 published_at_ns = 6;
+  string manifest_toml = 7;
+  // The publish was a no-op: this exact version was already published.
+  bool existing = 8;
+}
+
+message VersionsRequest {
+  // Only this agent (default: all).
+  string name = 1;
+}
+
+message VersionsResponse {
+  repeated AgentVersion versions = 1;
+}
